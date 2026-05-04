@@ -30,6 +30,11 @@ pub struct SidebarState {
     pub visible: bool,
     #[serde(default = "default_sidebar_width")]
     pub width: i32,
+    /// Pixel height of the bottom "RECENT SESSIONS" section inside the sidebar.
+    /// 0 means "use the section's natural size" — i.e. the user hasn't dragged
+    /// the divider yet. Set when the user drags the inner vertical paned.
+    #[serde(default)]
+    pub recent_sessions_height: i32,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
@@ -157,6 +162,7 @@ impl Default for SidebarState {
         Self {
             visible: default_sidebar_visible(),
             width: default_sidebar_width(),
+            recent_sessions_height: 0,
         }
     }
 }

@@ -83,6 +83,16 @@ pub(crate) struct AppState {
     stack: gtk::Stack,
     sidebar_list: gtk::ListBox,
     paned: gtk::Paned,
+    /// Persisted pixel height of the RECENT SESSIONS section. 0 means the
+    /// user hasn't dragged the inner sidebar divider yet — natural sizing
+    /// applies on next show.
+    recent_sessions_height: Rc<Cell<i32>>,
+    /// Set to true once `apply_recent_sessions_height` has had its first
+    /// chance to apply the persisted position (i.e. allocation is ready).
+    /// Until then, position-notify events from GTK's initial layout pass
+    /// would clobber the loaded value with whatever default position GTK
+    /// chose, so the save handler ignores notifications while this is false.
+    recent_sessions_apply_done: Rc<Cell<bool>>,
     sidebar_animation: Option<adw::TimedAnimation>,
     sidebar_animation_epoch: u64,
     sidebar_expanded_width: i32,
@@ -356,6 +366,8 @@ fn apply_sidebar_state_immediately(state: &State, sidebar_state: &layout_state::
     let (paned, sidebar, width) = {
         let mut s = state.borrow_mut();
         s.sidebar_expanded_width = sidebar_state.width.max(SIDEBAR_WIDTH);
+        s.recent_sessions_height
+            .set(sidebar_state.recent_sessions_height.max(0));
         let sidebar = match s.paned.start_child() {
             Some(sidebar) => sidebar,
             None => return,
@@ -377,6 +389,46 @@ fn apply_sidebar_state_immediately(state: &State, sidebar_state: &layout_state::
 fn apply_top_bar_state_immediately(state: &State, visible: bool) {
     state.borrow_mut().top_bar_visible = visible;
     sync_top_bar_visibility(state);
+}
+
+/// Apply the persisted RECENT SESSIONS height to the inner sidebar paned.
+///
+/// The paned's allocation isn't always ready at map time, so this function
+/// reschedules itself on a short timeout if `allocation().height() == 0`,
+/// up to ~1 second total before giving up.
+fn apply_recent_sessions_height(paned: &gtk::Paned, state: &State, attempt: u32) {
+    let (stored, visible, already_done) = {
+        let s = state.borrow();
+        (
+            s.recent_sessions_height.get(),
+            s.recent_sessions_section.is_visible(),
+            s.recent_sessions_apply_done.get(),
+        )
+    };
+    if !visible || already_done {
+        return;
+    }
+    let height = paned.allocation().height();
+    if height <= 0 {
+        if attempt < 50 {
+            let paned = paned.clone();
+            let state = state.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(20), move || {
+                apply_recent_sessions_height(&paned, &state, attempt + 1);
+            });
+        }
+        return;
+    }
+    // Allocation is ready — claim the apply slot before touching position so
+    // the position-notify handler is allowed to save subsequent user drags.
+    state.borrow().recent_sessions_apply_done.set(true);
+    if stored <= 0 {
+        return;
+    }
+    let new_pos = (height - stored).max(40);
+    if paned.position() != new_pos {
+        paned.set_position(new_pos);
+    }
 }
 
 fn snapshot_session_state(state: &State) -> AppSessionState {
@@ -417,6 +469,7 @@ fn snapshot_session_state(state: &State) -> AppSessionState {
         sidebar: layout_state::SidebarState {
             visible: sidebar_visible,
             width: sidebar_width,
+            recent_sessions_height: s.recent_sessions_height.get(),
         },
         workspaces,
     })
@@ -787,10 +840,11 @@ row:selected .limux-ws-path {
     background-color: @window_bg_color;
 }
 /* Sticky-bottom "Recent Sessions" section: a 3-row list of agent sessions
- * (claude/codex) ordered by recency. Title mimics the WORKSPACES header. */
+ * (claude/codex) ordered by recency. Title mimics the WORKSPACES header.
+ * No border-top here — the gtk::Paned handle above the section already draws
+ * the separator line; adding our own makes it look "double". */
 .limux-recent-section {
-    border-top: 1px solid alpha(@window_fg_color, 0.08);
-    padding-top: 4px;
+    padding-top: 2px;
 }
 .limux-recent-title {
     color: alpha(@window_fg_color, 0.55);
@@ -1046,12 +1100,24 @@ pub fn build_window(app: &adw::Application) {
     let recent_sessions_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::Automatic)
-        .propagate_natural_height(true)
-        // Caps at roughly 5 rows tall (~40px each). Anything beyond scrolls.
-        .max_content_height(200)
+        .vexpand(true)
         .child(&recent_sessions_rows)
         .build();
     recent_sessions_section.append(&recent_sessions_scroll);
+
+    // Vertical paned so the user can drag the divider between workspaces and
+    // recent sessions. When the recent section is hidden, the workspaces list
+    // gets the full sidebar height.
+    let sidebar_paned = gtk::Paned::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .resize_start_child(true)
+        .resize_end_child(true)
+        .shrink_start_child(false)
+        .shrink_end_child(false)
+        .vexpand(true)
+        .start_child(&sidebar_scroll)
+        .end_child(&recent_sessions_section)
+        .build();
 
     let sidebar = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -1060,8 +1126,7 @@ pub fn build_window(app: &adw::Application) {
         .build();
     sidebar.add_css_class("limux-sidebar");
     sidebar.append(&sidebar_title);
-    sidebar.append(&sidebar_scroll);
-    sidebar.append(&recent_sessions_section);
+    sidebar.append(&sidebar_paned);
 
     let main_paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -1094,6 +1159,8 @@ pub fn build_window(app: &adw::Application) {
         stack: stack.clone(),
         sidebar_list: sidebar_list.clone(),
         paned: main_paned.clone(),
+        recent_sessions_height: Rc::new(Cell::new(0)),
+        recent_sessions_apply_done: Rc::new(Cell::new(false)),
         sidebar_animation: None,
         sidebar_animation_epoch: 0,
         sidebar_expanded_width: SIDEBAR_WIDTH,
@@ -1182,6 +1249,54 @@ pub fn build_window(app: &adw::Application) {
             if should_save {
                 request_session_save(&state);
             }
+        });
+    }
+
+    // Persist the inner sidebar paned divider (workspaces / recent-sessions).
+    // Only sample while the recent-sessions section is visible — when it's
+    // hidden the paned has no meaningful split. Stored as a pixel height of
+    // the bottom child so it survives sidebar-width changes.
+    {
+        let state_for_notify = state.clone();
+        sidebar_paned.connect_position_notify(move |paned| {
+            let alloc = paned.allocation();
+            if alloc.height() <= 0 {
+                return;
+            }
+            let height = (alloc.height() - paned.position()).max(0);
+            let should_save = {
+                let s = state_for_notify.borrow();
+                if !s.recent_sessions_section.is_visible() {
+                    return;
+                }
+                // Suppress saves until the restore path has had its first
+                // chance to run. Otherwise GTK's default initial layout
+                // overwrites the loaded value with the natural-position
+                // height before we get to apply.
+                if !s.recent_sessions_apply_done.get() {
+                    return;
+                }
+                let changed = s.recent_sessions_height.get() != height;
+                if changed {
+                    s.recent_sessions_height.set(height);
+                }
+                changed
+            };
+            if should_save {
+                request_session_save(&state_for_notify);
+            }
+        });
+    }
+
+    // Re-apply the persisted height whenever the recent-sessions section
+    // becomes mapped (initial show after sidecars exist, or after user
+    // toggles workspace). The paned's allocation isn't always ready at map
+    // time — retry on a short timeout until it is, capped to avoid spinning.
+    {
+        let paned = sidebar_paned.clone();
+        let state_for_map = state.clone();
+        recent_sessions_section.connect_map(move |_| {
+            apply_recent_sessions_height(&paned, &state_for_map, 0);
         });
     }
 
