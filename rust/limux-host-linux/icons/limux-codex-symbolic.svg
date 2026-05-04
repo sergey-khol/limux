@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Codex: chevron pair (themable via currentColor) -->
+  <g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <polyline points="5.5,4.5 2,8 5.5,11.5"/>
+    <polyline points="10.5,4.5 14,8 10.5,11.5"/>
+  </g>
+</svg>

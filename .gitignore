@@ -1,0 +1,13 @@
+target/
+zig/.zig-cache/
+zig/zig-out/
+ghostty/.zig-cache/
+ghostty/zig-out/
+dist/
+*.tar.gz
+.worktrees/
+linux/
+__pycache__/
+*.py[cod]
+*.deb
+*.AppImage
