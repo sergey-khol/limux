@@ -490,17 +490,35 @@ fn apply_sidebar_paned_layout(
             outer.set_position(new_outer);
         }
     }
-    // Middle divider — pin RECENT to its stored height.
-    // After the outer set, middle's allocated height ≈ stored_bottom, so
-    // middle.position = stored_bottom - stored_recent gives RECENT exactly
-    // its stored slot. We don't read middle.allocation() because GTK hasn't
-    // necessarily run the layout pass yet; computing from stored_bottom is
-    // equivalent and avoids a stale-allocation race.
-    if commands_visible && recent_visible && stored_bottom > 0 && stored_recent > 0 {
-        let target_middle = (stored_bottom - stored_recent).max(0);
-        if middle.position() != target_middle {
-            middle.set_position(target_middle);
+    // Middle divider — defer until GTK has reallocated middle from the new
+    // outer position. If we set middle.position here, middle.allocation() is
+    // still the pre-layout value (often 0 or tiny if middle was just made
+    // visible), so set_position clamps and RECENT lands far from its stored
+    // slot. apply_middle_position_when_ready retries on a short timeout
+    // until middle has been allocated, then computes the target from the
+    // fresh allocation (which matches the save-side formula exactly).
+    if commands_visible && recent_visible && stored_recent > 0 {
+        apply_middle_position_when_ready(middle.clone(), stored_recent, 0);
+    }
+}
+
+/// Park `middle_paned`'s divider so RECENT ends up at exactly `stored_recent`
+/// pixels tall, retrying until middle has been allocated. Companion to
+/// `apply_sidebar_paned_layout` — runs in a deferred timeout so the outer
+/// paned's set_position has time to propagate into middle's allocation.
+fn apply_middle_position_when_ready(middle: gtk::Paned, stored_recent: i32, attempt: u32) {
+    let alloc = middle.allocation().height();
+    if alloc <= 0 || alloc < stored_recent {
+        if attempt < 50 {
+            glib::timeout_add_local_once(std::time::Duration::from_millis(20), move || {
+                apply_middle_position_when_ready(middle, stored_recent, attempt + 1);
+            });
         }
+        return;
+    }
+    let target = (alloc - stored_recent).max(0);
+    if middle.position() != target {
+        middle.set_position(target);
     }
 }
 
