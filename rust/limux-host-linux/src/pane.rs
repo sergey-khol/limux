@@ -1019,6 +1019,7 @@ fn make_terminal_callbacks(
     let tid_for_title = tab_id.to_string();
     let title_label = title_label.clone();
     let state_for_title = internals.tab_state.clone();
+    let callbacks_for_title = internals.callbacks.clone();
     let callbacks_for_bell = internals.callbacks.clone();
     let callbacks_for_pwd = internals.callbacks.clone();
     let callbacks_for_close = internals.callbacks.clone();
@@ -1052,7 +1053,19 @@ fn make_terminal_callbacks(
             } else {
                 title.to_string()
             };
+            if title_label.label().as_str() == display {
+                // Already showing this title — skip the state-changed ping so
+                // we don't spam request_session_save with no-op events.
+                return;
+            }
             title_label.set_label(&display);
+            // Tell the window layer the tab label changed so the sidebar's
+            // session-row titles (which read pane::tab_title) get re-rendered
+            // on the next idle. Without this poke, the rows would stay frozen
+            // at whatever label was set the last time something else triggered
+            // a save (e.g. a Stop hook), even though claude/codex update the
+            // OSC title mid-session.
+            (callbacks_for_title.on_state_changed)();
         }),
         on_pwd_changed: Box::new(move |pwd: &str| {
             *term_cwd_for_pwd.borrow_mut() = Some(pwd.to_string());
@@ -1741,10 +1754,35 @@ pub fn is_pane_widget(widget: &gtk::Widget) -> bool {
 }
 
 pub fn tab_title(pane_widget: &gtk::Widget, tab_id: &str) -> Option<String> {
-    let internals = find_pane_internals(pane_widget)?;
-    let tab_state = internals.tab_state.borrow();
-    let entry = tab_state.tabs.iter().find(|entry| entry.id == tab_id)?;
-    Some(entry.title_label.label().to_string())
+    // Walk every pane under `pane_widget` (a workspace root may be a split
+    // container, or just a wrapper before the first pane). The previous
+    // single-pane lookup via `find_pane_internals` worked only when
+    // `pane_widget` itself was a leaf pane Box — siblings under splits
+    // returned None, which made the sidebar's session-row titles fall back
+    // to the cwd basename for every tab outside the first pane.
+    let mut found: Option<String> = None;
+    walk_panes(pane_widget, &mut |internals| {
+        let tab_state = internals.tab_state.borrow();
+        if let Some(entry) = tab_state.tabs.iter().find(|entry| entry.id == tab_id) {
+            found = Some(entry.title_label.label().to_string());
+            return false; // stop walking — we found it.
+        }
+        true
+    });
+    found
+}
+
+pub fn tab_color(pane_widget: &gtk::Widget, tab_id: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+    walk_panes(pane_widget, &mut |internals| {
+        let tab_state = internals.tab_state.borrow();
+        if let Some(entry) = tab_state.tabs.iter().find(|entry| entry.id == tab_id) {
+            found = entry.custom_color.clone();
+            return false;
+        }
+        true
+    });
+    found
 }
 
 pub fn tab_working_directory(pane_widget: &gtk::Widget, tab_id: &str) -> Option<String> {
