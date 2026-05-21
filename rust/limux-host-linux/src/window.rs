@@ -68,6 +68,19 @@ struct Workspace {
     /// Path label shown below workspace name in sidebar.
     #[allow(dead_code)]
     path_label: gtk::Label,
+    /// Chevron toggle that opens/closes the per-workspace session list.
+    /// Hidden when the workspace has no live agent tabs.
+    expander_button: gtk::ToggleButton,
+    /// Animated revealer wrapping the session list.
+    sessions_revealer: gtk::Revealer,
+    /// Container repopulated by `refresh_workspace_sessions` with one row per
+    /// live agent tab in this workspace.
+    sessions_box: gtk::Box,
+    /// One-shot flag: workspaces restored from disk with `expanded: true` need
+    /// to be re-expanded *after* `refresh_workspace_sessions` has populated
+    /// their session rows (otherwise the refresh would force-collapse them
+    /// when no rows have been added yet). The refresh consumes this flag.
+    restore_expanded: Cell<bool>,
 }
 
 pub(crate) struct AppState {
@@ -109,6 +122,12 @@ pub(crate) struct AppState {
     /// Last sidecar dir snapshot used to decide whether the section needs
     /// rebuilding. Avoids parsing transcripts on every wakeup.
     recent_sessions_snapshot: Vec<(String, std::time::SystemTime)>,
+    /// Cached result of `recent_sessions(usize::MAX)`. Recomputed only when
+    /// `recent_sessions_snapshot` changes. Both `refresh_recent_sessions_section`
+    /// and `refresh_workspace_sessions` read from this — without the cache they
+    /// each call `recent_sessions()` (which tail-reads every transcript on disk)
+    /// independently per trigger, doubling the heaviest cost in the refresh.
+    recent_sessions_pool: Vec<crate::limux_tab_sidecar::RecentSession>,
     /// `gio::FileMonitor` watching `~/.config/limux-tabs/`. Holding it keeps
     /// the inotify subscription alive; dropping unsubscribes.
     _sidecar_monitor: Option<gio::FileMonitor>,
@@ -303,6 +322,12 @@ fn request_session_save(state: &State) {
                 };
                 if should_save {
                     save_session_now(&state);
+                    // Layout/tab changes may have added or closed agent tabs;
+                    // the sidecar FS watcher doesn't fire on tab close, so we
+                    // refresh per-workspace session expansions here. Cheap
+                    // (O(workspaces*tabs) small json reads) and naturally
+                    // batched onto idle alongside the save.
+                    refresh_workspace_sessions(&state);
                 }
             });
         }
@@ -454,6 +479,7 @@ fn snapshot_session_state(state: &State) -> AppSessionState {
                 cwd,
                 folder_path,
                 custom_color: workspace.custom_color.clone(),
+                expanded: workspace.expander_button.is_active(),
                 layout: workspace
                     .split_container
                     .tree()
@@ -918,6 +944,21 @@ row:selected .limux-ws-idea-btn image,
     filter: none;
     opacity: 1;
 }
+/* Per-workspace expander chevron + nested session list */
+.limux-ws-expander {
+    min-width: 16px;
+    min-height: 16px;
+    padding: 0 2px;
+    margin-right: 2px;
+    color: alpha(@window_fg_color, 0.5);
+}
+.limux-ws-expander:hover {
+    color: @window_fg_color;
+}
+.limux-ws-sessions {
+    margin-left: 18px;
+    margin-top: 2px;
+}
 "#;
 
 const CONTENT_BACKGROUND_RGB: (u8, u8, u8) = (23, 23, 23);
@@ -1192,6 +1233,7 @@ pub fn build_window(app: &adw::Application) {
         recent_sessions_section: recent_sessions_section.clone(),
         recent_sessions_rows: recent_sessions_rows.clone(),
         recent_sessions_snapshot: Vec::new(),
+        recent_sessions_pool: Vec::new(),
         _sidecar_monitor: None,
         _theme_portal_signal: None,
         _theme_gnome_settings: None,
@@ -1402,8 +1444,12 @@ const ATTENTION_CSS_CLASS: &str = "limux-ws-attention";
 ///     filesystem event.
 fn start_attention_watcher(state: &State, window: &adw::ApplicationWindow) {
     // Initial render so the recent-sessions section and highlights show on
-    // startup without waiting for the first event.
+    // startup without waiting for the first event. Populate the pool cache
+    // up front so both refresh functions read it instead of each calling
+    // recent_sessions() on their own.
+    refresh_recent_sessions_pool(state);
     refresh_recent_sessions_section(state);
+    refresh_workspace_sessions(state);
     {
         let attention = crate::limux_tab_sidecar::read_attention_entries();
         reconcile_attention_highlight(state, window, attention);
@@ -1470,8 +1516,22 @@ fn on_sidecar_dir_changed(state: &State, window: &adw::ApplicationWindow) {
     let changed = state.borrow().recent_sessions_snapshot != snapshot;
     if changed {
         state.borrow_mut().recent_sessions_snapshot = snapshot;
+        // Refresh the cached pool once; both refresh functions read from
+        // it. Without this, each would call recent_sessions() independently
+        // — and that's the function that tail-reads every transcript on
+        // disk to extract ai-title, so we'd pay that cost twice per event.
+        refresh_recent_sessions_pool(state);
         refresh_recent_sessions_section(state);
+        refresh_workspace_sessions(state);
     }
+}
+
+/// Recompute `state.recent_sessions_pool` from the on-disk sidecar set. Call
+/// this only when `recent_sessions_snapshot` has actually changed — otherwise
+/// you pay the transcript-tail-read cost for nothing.
+fn refresh_recent_sessions_pool(state: &State) {
+    let pool = crate::limux_tab_sidecar::recent_sessions(usize::MAX);
+    state.borrow_mut().recent_sessions_pool = pool;
 }
 
 /// Re-run attention reconciliation against the current sidecar state. Called
@@ -1490,7 +1550,74 @@ fn refresh_recent_sessions_section(state: &State) {
     /// visible portion at ~5 rows, so the rest are reachable by scrolling.
     const MAX_ROWS: usize = 10;
 
-    let sessions = crate::limux_tab_sidecar::recent_sessions(MAX_ROWS);
+    // Start from the cached pool (the full deduped, transcript-filtered set
+    // from recent_sessions). Then augment with any live tabs whose session
+    // isn't yet in the pool — these are fresh agent sessions whose JSONL
+    // transcript hasn't been touched on disk yet, so recent_sessions
+    // filtered them out. Without this, fresh sessions wouldn't show up in
+    // the bottom panel until the first response, same bug the workspace
+    // expansion had. After merging we re-sort by last_activity and take
+    // the top MAX_ROWS.
+    let mut sessions: Vec<crate::limux_tab_sidecar::RecentSession> = {
+        let s = state.borrow();
+        s.recent_sessions_pool.clone()
+    };
+    let mut seen_session_ids: std::collections::HashSet<String> = sessions
+        .iter()
+        .map(|s| s.session_id.clone())
+        .collect();
+    let live_extras: Vec<crate::limux_tab_sidecar::RecentSession> = {
+        let s = state.borrow();
+        s.workspaces
+            .iter()
+            .flat_map(|ws| pane::workspace_tab_ids(&ws.root))
+            .filter_map(|tid| {
+                let session_id = crate::limux_tab_sidecar::session_id_for_tab(&tid)?;
+                if !seen_session_ids.insert(session_id) {
+                    return None;
+                }
+                crate::limux_tab_sidecar::session_for_tab(&tid)
+            })
+            .collect()
+    };
+    sessions.extend(live_extras);
+    sessions.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
+    sessions.truncate(MAX_ROWS);
+
+    // Swap pool entries' tab_ids to live tab_ids sharing the same session_id
+    // when possible. See refresh_workspace_sessions for the rationale: a
+    // stale sidecar with a fresher mtime can win the recent_sessions dedupe
+    // and leave the pool entry pointing at a dead tab_id, which then breaks
+    // pane::tab_title resolution and routes clicks at the wrong workspace.
+    {
+        let s = state.borrow();
+        let live_pairs: Vec<(String, String)> = s
+            .workspaces
+            .iter()
+            .flat_map(|ws| pane::workspace_tab_ids(&ws.root))
+            .filter_map(|tid| {
+                crate::limux_tab_sidecar::session_id_for_tab(&tid)
+                    .map(|sid| (tid, sid))
+            })
+            .collect();
+        drop(s);
+        let live_tab_set: std::collections::HashSet<&str> =
+            live_pairs.iter().map(|(t, _)| t.as_str()).collect();
+        let mut session_to_live_tab: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::new();
+        for (tid, sid) in &live_pairs {
+            session_to_live_tab
+                .entry(sid.as_str())
+                .or_insert(tid.as_str());
+        }
+        for session in &mut sessions {
+            if !live_tab_set.contains(session.tab_id.as_str()) {
+                if let Some(live_tid) = session_to_live_tab.get(session.session_id.as_str()) {
+                    session.tab_id = (*live_tid).to_string();
+                }
+            }
+        }
+    }
 
     // Pull the current attention set so we can paint each row's icon blue if
     // its tab has an unread turn-complete. We read AFTER reconcile has run
@@ -1502,11 +1629,32 @@ fn refresh_recent_sessions_section(state: &State) {
             .map(|e| e.tab_id)
             .collect();
 
-    let (section, rows) = {
+    // Snapshot per-workspace info for the "Workspace / Tab" title rewrite
+    // below. We hold the borrow only long enough to clone names + root widget
+    // handles + folder paths — actual widget mutations happen after the
+    // borrow is dropped (build_recent_session_row borrows state itself).
+    struct WsInfo {
+        name: String,
+        root: gtk::Widget,
+        folder_path: Option<String>,
+        custom_color: Option<String>,
+    }
+    let (section, rows, workspaces): (gtk::Box, gtk::Box, Vec<WsInfo>) = {
         let s = state.borrow();
+        let workspaces = s
+            .workspaces
+            .iter()
+            .map(|ws| WsInfo {
+                name: ws.name.clone(),
+                root: ws.root.clone(),
+                folder_path: ws.folder_path.clone(),
+                custom_color: ws.custom_color.clone(),
+            })
+            .collect();
         (
             s.recent_sessions_section.clone(),
             s.recent_sessions_rows.clone(),
+            workspaces,
         )
     };
 
@@ -1520,17 +1668,273 @@ fn refresh_recent_sessions_section(state: &State) {
         return;
     }
 
-    for session in sessions {
+    // tab_id -> workspace index, for O(1) live-tab ownership lookups below.
+    let mut tab_owner: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (i, ws) in workspaces.iter().enumerate() {
+        for tid in pane::workspace_tab_ids(&ws.root) {
+            tab_owner.insert(tid, i);
+        }
+    }
+
+    // Rewrite each session's title to "Workspace / Tab" and, in parallel,
+    // build a Pango-markup version that paints the workspace half in the
+    // workspace's custom_color and (rarely) the tab half in the tab's own
+    // custom_color. Owner workspace is picked by, in order: (1) live tab
+    // membership, (2) folder_path matching session.cwd. Tab name is the live
+    // ghostty tab title when available, otherwise the existing session.title
+    // (cwd basename or session_id[..8]).
+    let mut titles_markup: Vec<Option<String>> = Vec::with_capacity(sessions.len());
+    for session in &mut sessions {
+        let owner_idx = tab_owner.get(&session.tab_id).copied().or_else(|| {
+            let session_cwd = canonicalize_or_self(&session.cwd);
+            workspaces.iter().position(|w| {
+                w.folder_path
+                    .as_deref()
+                    .map(|p| canonicalize_or_self(p) == session_cwd)
+                    .unwrap_or(false)
+            })
+        });
+        let live_tab_name = owner_idx
+            .and_then(|i| pane::tab_title(&workspaces[i].root, &session.tab_id))
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let tab_name = live_tab_name.unwrap_or_else(|| session.title.clone());
+        let tab_color = owner_idx
+            .and_then(|i| pane::tab_color(&workspaces[i].root, &session.tab_id));
+
+        // Plain title (used for tooltip).
+        session.title = match owner_idx {
+            Some(i) => format!("{} / {}", workspaces[i].name, tab_name),
+            None => tab_name.clone(),
+        };
+
+        // Markup title (used for the label render). Skip if neither half has
+        // a color — passing None falls back to the plain text path.
+        let ws_color = owner_idx.and_then(|i| workspaces[i].custom_color.clone());
+        let markup = if ws_color.is_some() || tab_color.is_some() {
+            let escaped_tab = glib::markup_escape_text(&tab_name);
+            let tab_span = match tab_color.as_deref() {
+                Some(c) => format!("<span background=\"{}\" bgalpha=\"26%\">{}</span>", c, escaped_tab),
+                None => escaped_tab.to_string(),
+            };
+            match owner_idx {
+                Some(i) => {
+                    let escaped_ws = glib::markup_escape_text(&workspaces[i].name);
+                    let ws_span = match ws_color.as_deref() {
+                        Some(c) => format!("<span background=\"{}\" bgalpha=\"26%\">{}</span>", c, escaped_ws),
+                        None => escaped_ws.to_string(),
+                    };
+                    Some(format!("{} / {}", ws_span, tab_span))
+                }
+                None => Some(tab_span),
+            }
+        } else {
+            None
+        };
+        titles_markup.push(markup);
+    }
+
+    for (session, markup) in sessions.into_iter().zip(titles_markup.into_iter()) {
         let is_unread = unread.contains(&session.tab_id);
-        rows.append(&build_recent_session_row(state, &session, is_unread));
+        rows.append(&build_recent_session_row(
+            state,
+            &session,
+            is_unread,
+            markup.as_deref(),
+        ));
     }
     section.set_visible(true);
+}
+
+/// Populate each workspace's per-row session expansion with rows for every
+/// live agent tab in that workspace. Uses the global `recent_sessions` list
+/// as its source so ordering (max attention_at → min started_at → min
+/// transcript mtime → sidecar mtime, deduped by session_id) matches the
+/// bottom RECENT SESSIONS panel exactly. Then filtered to the workspace's
+/// live tab_ids and rendered with the live tab title as the row's first
+/// line.
+///
+/// Called from `on_sidecar_dir_changed` (sidecar created/modified) and from
+/// the idle-batched `request_session_save` flush (catches tab open/close
+/// since the FS watcher doesn't fire on tab close).
+///
+/// Also honors each Workspace's one-shot `restore_expanded` flag: when a
+/// restored workspace had the expander open at save time, this re-opens it
+/// once sessions have been populated (so we don't briefly flash an empty
+/// drawer at startup).
+/// Among the workspaces that already claim a tab_id (via `workspace_tab_ids`),
+/// pick the one whose folder_path (or live cwd) best matches `session_cwd`.
+/// Used to disambiguate stale layout state where the same tab_id ended up in
+/// more than one workspace's pane tree — without this, the session row would
+/// appear under every claimant and clicks would land on whichever workspace
+/// happened to come first in the list.
+///
+/// `claimants` carries `(workspace_idx, folder_path_canonical, cwd_canonical)`
+/// per claiming workspace. Empty → None. Single claimant → that one outright.
+/// Multiple → deepest ancestor match wins; tiebreak is "first claimant in the
+/// input order" so callers can pass workspaces in priority order.
+fn pick_best_live_owner(
+    claimants: &[(usize, Option<String>, Option<String>)],
+    session_cwd: &str,
+) -> Option<usize> {
+    match claimants.len() {
+        0 => None,
+        1 => Some(claimants[0].0),
+        _ => {
+            let mut best: Option<(usize, usize)> = None;
+            for (idx, folder, cwd) in claimants {
+                for candidate in [folder, cwd] {
+                    if let Some(c) = candidate.as_deref() {
+                        if path_is_ancestor_or_equal(c, session_cwd) {
+                            let len = c.len();
+                            if best.map_or(true, |(_, blen)| len > blen) {
+                                best = Some((*idx, len));
+                            }
+                        }
+                    }
+                }
+            }
+            Some(best.map(|(i, _)| i).unwrap_or(claimants[0].0))
+        }
+    }
+}
+
+fn refresh_workspace_sessions(state: &State) {
+    let unread: std::collections::HashSet<String> =
+        crate::limux_tab_sidecar::read_attention_entries()
+            .into_iter()
+            .map(|e| e.tab_id)
+            .collect();
+
+    // Read the cached pool. Provides session-level metadata (description =
+    // ai-title / last-prompt, and last_activity computed with sibling
+    // propagation by session_id) — indexed by session_id and looked up per
+    // live tab below. Note: we deliberately *don't* render the pool directly
+    // here. Iterating per-workspace live tabs instead means each row
+    // corresponds to exactly one live tab in exactly one workspace, so
+    // pane::tab_title always resolves against the right tab and there's no
+    // chance of stale tab_ids leaking in via the dedupe.
+    let pool_by_session_id: std::collections::HashMap<
+        String,
+        crate::limux_tab_sidecar::RecentSession,
+    > = {
+        let s = state.borrow();
+        s.recent_sessions_pool
+            .iter()
+            .map(|s| (s.session_id.clone(), s.clone()))
+            .collect()
+    };
+
+    struct WsSnapshot {
+        root: gtk::Widget,
+        expander: gtk::ToggleButton,
+        revealer: gtk::Revealer,
+        container: gtk::Box,
+        live_tab_ids: Vec<String>,
+        restore_expanded: bool,
+    }
+    let snapshots: Vec<WsSnapshot> = {
+        let s = state.borrow();
+        s.workspaces
+            .iter()
+            .map(|ws| WsSnapshot {
+                root: ws.root.clone(),
+                expander: ws.expander_button.clone(),
+                revealer: ws.sessions_revealer.clone(),
+                container: ws.sessions_box.clone(),
+                live_tab_ids: pane::workspace_tab_ids(&ws.root),
+                restore_expanded: ws.restore_expanded.replace(false),
+            })
+            .collect()
+    };
+
+    for snap in &snapshots {
+        while let Some(child) = snap.container.first_child() {
+            snap.container.remove(&child);
+        }
+
+        // Build per-workspace rows directly from live tab_ids. For each tab
+        // that has a sidecar, materialize a RecentSession seeded with the
+        // pool entry for that session_id (so last_activity and description
+        // match the global panel's ordering / ai-title), then rewrite
+        // tab_id + title to reflect *this* live tab.
+        //
+        // Fallback: when the pool doesn't have the session (e.g. a freshly
+        // started agent whose transcript JSONL doesn't exist on disk yet —
+        // recent_sessions filters those out), build the row straight from
+        // the sidecar via `session_for_tab`. Without this fallback the row
+        // wouldn't appear until the agent's first Stop hook fired AND the
+        // transcript file existed.
+        let mut rows: Vec<crate::limux_tab_sidecar::RecentSession> = snap
+            .live_tab_ids
+            .iter()
+            .filter_map(|tid| {
+                let session_id =
+                    crate::limux_tab_sidecar::session_id_for_tab(tid)?;
+                let mut row = match pool_by_session_id.get(&session_id) {
+                    Some(base) => base.clone(),
+                    None => crate::limux_tab_sidecar::session_for_tab(tid)?,
+                };
+                row.tab_id = tid.clone();
+                Some(row)
+            })
+            .collect();
+        rows.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
+
+        // Title: whatever the live ghostty tab label says — that captures
+        // both the user's manual renames (custom_name takes precedence on
+        // the label widget) and the agent / terminal auto-set titles. The
+        // ai-title / last-prompt stays on the description line below.
+        for row in &mut rows {
+            if let Some(label) = pane::tab_title(&snap.root, &row.tab_id) {
+                let trimmed = label.trim();
+                if !trimmed.is_empty() {
+                    row.title = trimmed.to_string();
+                }
+            }
+        }
+
+        let has_sessions = !rows.is_empty();
+        snap.expander.set_visible(has_sessions);
+        if !has_sessions {
+            if snap.expander.is_active() {
+                snap.expander.set_active(false);
+            }
+            snap.revealer.set_reveal_child(false);
+            continue;
+        }
+        for row in rows {
+            let is_unread = unread.contains(&row.tab_id);
+            // In rare cases the user has assigned a custom color to a tab;
+            // paint the title in that color so it stands out. No workspace
+            // prefix here — these rows are already nested under the
+            // workspace's expander.
+            let markup = pane::tab_color(&snap.root, &row.tab_id).map(|c| {
+                format!(
+                    "<span background=\"{}\" bgalpha=\"26%\">{}</span>",
+                    c,
+                    glib::markup_escape_text(&row.title)
+                )
+            });
+            snap.container.append(&build_recent_session_row(
+                state,
+                &row,
+                is_unread,
+                markup.as_deref(),
+            ));
+        }
+        if snap.restore_expanded && !snap.expander.is_active() {
+            snap.expander.set_active(true);
+        }
+    }
 }
 
 fn build_recent_session_row(
     state: &State,
     session: &crate::limux_tab_sidecar::RecentSession,
     unread: bool,
+    title_markup: Option<&str>,
 ) -> gtk::Button {
     let row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -1556,11 +1960,16 @@ fn build_recent_session_row(
         .build();
 
     let title_label = gtk::Label::builder()
-        .label(&session.title)
         .xalign(0.0)
         .ellipsize(gtk::pango::EllipsizeMode::End)
         .single_line_mode(true)
         .build();
+    if let Some(markup) = title_markup {
+        title_label.set_use_markup(true);
+        title_label.set_markup(markup);
+    } else {
+        title_label.set_text(&session.title);
+    }
     title_label.add_css_class("limux-recent-row-title");
     labels.append(&title_label);
 
@@ -1623,14 +2032,38 @@ fn build_recent_session_row(
 /// In branches 2 and 3 the resume command is `claude --resume <id>` or
 /// `codex resume <id>`, depending on the sidecar's `tool` field.
 fn navigate_to_tab(state: &State, tab_id: &str) {
-    // Branch 1: live tab.
+    // Branch 1: live tab. If more than one workspace's pane tree claims this
+    // tab_id (stale layout state), pick the one whose folder_path / cwd best
+    // matches the session's recorded cwd — same disambiguation
+    // `refresh_workspace_sessions` uses, so the chevron drawer and the click
+    // resolve consistently.
     let live_idx = {
         let s = state.borrow();
-        s.workspaces.iter().position(|ws| {
-            pane::workspace_tab_ids(&ws.root)
-                .iter()
-                .any(|id| id == tab_id)
-        })
+        let claimants: Vec<(usize, Option<String>, Option<String>)> = s
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|(_, ws)| {
+                pane::workspace_tab_ids(&ws.root)
+                    .iter()
+                    .any(|id| id == tab_id)
+            })
+            .map(|(i, ws)| {
+                (
+                    i,
+                    ws.folder_path.as_deref().map(canonicalize_or_self),
+                    ws.cwd.borrow().as_deref().map(canonicalize_or_self),
+                )
+            })
+            .collect();
+        if claimants.is_empty() {
+            None
+        } else {
+            let session_cwd = crate::limux_tab_sidecar::resume_plan_for(tab_id)
+                .map(|p| canonicalize_or_self(&p.cwd))
+                .unwrap_or_default();
+            pick_best_live_owner(&claimants, &session_cwd)
+        }
     };
     if let Some(idx) = live_idx {
         activate_workspace_shortcut(state, idx);
@@ -2671,20 +3104,41 @@ fn activate_last_workspace_shortcut(state: &State) {
 // Sidebar row
 // ---------------------------------------------------------------------------
 
-fn build_sidebar_row(
-    name: &str,
-    folder_path: Option<&str>,
-) -> (
-    gtk::ListBoxRow,
-    gtk::Label,
-    gtk::Button,         // claude
-    gtk::Button,         // codex
-    gtk::Button,         // idea
-    gtk::ToggleButton,   // power (visible when any tab has a pin_command)
-    gtk::Label,
-    gtk::Label,
-    gtk::Label,
-) {
+/// Widgets that the workspace row construction yields back to the caller.
+/// Returned as a struct rather than a 12-tuple to keep call sites readable.
+struct SidebarRowWidgets {
+    row: gtk::ListBoxRow,
+    name_label: gtk::Label,
+    claude_button: gtk::Button,
+    codex_button: gtk::Button,
+    idea_button: gtk::Button,
+    power_button: gtk::ToggleButton,
+    notify_dot: gtk::Label,
+    notify_label: gtk::Label,
+    path_label: gtk::Label,
+    /// Chevron toggle on the left of the row. Hidden by default; shown when
+    /// `refresh_workspace_sessions` finds at least one live agent tab in this
+    /// workspace.
+    expander_button: gtk::ToggleButton,
+    /// Animated collapse/expand container for the per-workspace session list.
+    sessions_revealer: gtk::Revealer,
+    /// Vertical box inside `sessions_revealer`. Cleared and repopulated by
+    /// `refresh_workspace_sessions` with one row per live agent tab.
+    sessions_box: gtk::Box,
+}
+
+fn build_sidebar_row(name: &str, folder_path: Option<&str>) -> SidebarRowWidgets {
+    let expander_button = gtk::ToggleButton::builder()
+        .icon_name("pan-end-symbolic")
+        .has_frame(false)
+        .build();
+    expander_button.add_css_class("flat");
+    expander_button.add_css_class("limux-ws-expander");
+    expander_button.set_focus_on_click(false);
+    expander_button.set_valign(gtk::Align::Center);
+    expander_button.set_tooltip_text(Some("Show agent sessions in this workspace"));
+    expander_button.set_visible(false);
+
     let notify_dot = gtk::Label::builder().label("\u{25CF}").build();
     notify_dot.add_css_class("limux-notify-dot-hidden");
 
@@ -2743,6 +3197,7 @@ fn build_sidebar_row(
     power_button.set_visible(false);
 
     let top_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    top_row.append(&expander_button);
     top_row.append(&notify_dot);
     top_row.append(&name_label);
     top_row.append(&claude_button);
@@ -2772,6 +3227,32 @@ fn build_sidebar_row(
         .build();
     notify_label.add_css_class("limux-notify-msg");
 
+    let sessions_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(0)
+        .build();
+    sessions_box.add_css_class("limux-ws-sessions");
+
+    let sessions_revealer = gtk::Revealer::builder()
+        .transition_type(gtk::RevealerTransitionType::SlideDown)
+        .reveal_child(false)
+        .child(&sessions_box)
+        .build();
+
+    // Toggle the revealer + swap the chevron icon when the expander is clicked.
+    {
+        let revealer = sessions_revealer.clone();
+        expander_button.connect_toggled(move |btn| {
+            let open = btn.is_active();
+            revealer.set_reveal_child(open);
+            btn.set_icon_name(if open {
+                "pan-down-symbolic"
+            } else {
+                "pan-end-symbolic"
+            });
+        });
+    }
+
     let vbox = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(2)
@@ -2780,11 +3261,12 @@ fn build_sidebar_row(
     vbox.append(&top_row);
     vbox.append(&path_label);
     vbox.append(&notify_label);
+    vbox.append(&sessions_revealer);
 
     let row = gtk::ListBoxRow::new();
     row.set_child(Some(&vbox));
 
-    (
+    SidebarRowWidgets {
         row,
         name_label,
         claude_button,
@@ -2794,7 +3276,10 @@ fn build_sidebar_row(
         notify_dot,
         notify_label,
         path_label,
-    )
+        expander_button,
+        sessions_revealer,
+        sessions_box,
+    }
 }
 
 /// Abbreviate a path by replacing the home directory with ~.
@@ -3552,7 +4037,7 @@ fn create_workspace_for_tab(state: &State, payload: &str) -> bool {
     let split_container = SplitTreeContainer::new(state, pane.clone().upcast());
     let root = split_container.widget().clone();
 
-    let (
+    let SidebarRowWidgets {
         row,
         name_label,
         claude_button,
@@ -3562,7 +4047,10 @@ fn create_workspace_for_tab(state: &State, payload: &str) -> bool {
         notify_dot,
         notify_label,
         path_label,
-    ) = build_sidebar_row(&seed.name, seed.folder_path.as_deref());
+        expander_button,
+        sessions_revealer,
+        sessions_box,
+    } = build_sidebar_row(&seed.name, seed.folder_path.as_deref());
     let row_clone = row.clone();
     {
         let mut app_state = state.borrow_mut();
@@ -3597,6 +4085,10 @@ fn create_workspace_for_tab(state: &State, payload: &str) -> bool {
             cwd: Rc::new(RefCell::new(seed.cwd.clone())),
             folder_path: seed.folder_path.clone(),
             path_label,
+            expander_button,
+            sessions_revealer,
+            sessions_box,
+            restore_expanded: Cell::new(false),
         });
         app_state.active_idx = app_state.workspaces.len() - 1;
         app_state.stack.set_visible_child_name(&stack_name);
@@ -4082,6 +4574,7 @@ fn create_workspace_with_folder(state: &State, name: &str, folder_path: &str) {
         cwd: Some(folder_path.to_string()),
         folder_path: Some(folder_path.to_string()),
         custom_color: None,
+        expanded: false,
         layout: LayoutNodeState::Pane(PaneState::fallback(Some(folder_path))),
     };
     add_workspace_from_state(state, &workspace);
@@ -4369,7 +4862,7 @@ fn add_workspace_from_state(state: &State, workspace: &WorkspaceState) {
         build_workspace_root(state, &shortcuts, &id, working_dir, &workspace.layout);
     stack.add_named(&root, Some(&stack_name));
 
-    let (
+    let SidebarRowWidgets {
         row,
         name_label,
         claude_button,
@@ -4379,7 +4872,10 @@ fn add_workspace_from_state(state: &State, workspace: &WorkspaceState) {
         notify_dot,
         notify_label,
         path_label,
-    ) = build_sidebar_row(&workspace.name, workspace.folder_path.as_deref());
+        expander_button,
+        sessions_revealer,
+        sessions_box,
+    } = build_sidebar_row(&workspace.name, workspace.folder_path.as_deref());
     sidebar_list.append(&row);
     install_workspace_row_interactions(
         state,
@@ -4411,6 +4907,10 @@ fn add_workspace_from_state(state: &State, workspace: &WorkspaceState) {
         cwd,
         folder_path: workspace.folder_path.clone(),
         path_label,
+        expander_button,
+        sessions_revealer,
+        sessions_box,
+        restore_expanded: Cell::new(workspace.expanded),
     };
 
     if workspace.favorite {

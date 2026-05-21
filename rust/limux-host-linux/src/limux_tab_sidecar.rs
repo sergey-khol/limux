@@ -43,6 +43,13 @@ struct Sidecar {
     /// (only an actual completed turn does).
     #[serde(default)]
     attention_at: Option<String>,
+    /// Most recent user prompt, written by claude's `UserPromptSubmit` hook
+    /// (`~/.claude/hooks/limux-prompt.sh`) the moment the user hits enter —
+    /// before claude has appended the message to the transcript JSONL.
+    /// Lets the sidebar's description line update on submit instead of
+    /// waiting for the Stop hook. Truncated to ~500 chars by the hook.
+    #[serde(default)]
+    last_prompt: Option<String>,
 }
 
 /// Per-tab attention status snapshot used by the sidebar highlight logic.
@@ -134,6 +141,70 @@ fn read_sidecar(tab_id: &str) -> Option<Sidecar> {
     let path = sidecar_path(tab_id)?;
     let bytes = std::fs::read(&path).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+/// Return the `session_id` recorded in `tab_id`'s sidecar, if any. Used by
+/// the sidebar to map "this live tab" back to its agent session so a pool
+/// entry surfaced by `recent_sessions()` under one tab_id can be re-pointed
+/// at a *live* tab_id sharing the same session_id (otherwise pane::tab_title
+/// and the click handler resolve against a dead/stale tab_id).
+pub fn session_id_for_tab(tab_id: &str) -> Option<String> {
+    let sidecar = read_sidecar(tab_id)?;
+    if sidecar.session_id.is_empty() {
+        None
+    } else {
+        Some(sidecar.session_id)
+    }
+}
+
+/// Build a minimal `RecentSession` straight from `tab_id`'s sidecar, without
+/// requiring the transcript file to exist yet. Used by the per-workspace
+/// session expansion as a fallback when `recent_sessions()` hasn't yet
+/// surfaced this session (it filters out entries whose transcript file
+/// isn't on disk, so fresh agent sessions where the JSONL hasn't been
+/// touched yet wouldn't show up — and the user wants the row to appear as
+/// soon as the agent starts, not only after the first response).
+///
+/// `last_activity` is the sidecar mtime (best signal we have without a
+/// transcript). `description` is parsed if the transcript exists, else
+/// empty.
+pub fn session_for_tab(tab_id: &str) -> Option<RecentSession> {
+    let sidecar = read_sidecar(tab_id)?;
+    if sidecar.session_id.is_empty() {
+        return None;
+    }
+    let tool = if sidecar.tool.is_empty() {
+        "claude".to_string()
+    } else {
+        sidecar.tool
+    };
+    let last_activity = sidecar_path(tab_id)
+        .and_then(|p| std::fs::metadata(&p).ok())
+        .and_then(|m| m.modified().ok())
+        .unwrap_or_else(std::time::SystemTime::now);
+    let title = title_for(&sidecar.cwd, &sidecar.session_id);
+    let description = sidecar
+        .last_prompt
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if sidecar.transcript_path.is_empty()
+                || !Path::new(&sidecar.transcript_path).exists()
+            {
+                String::new()
+            } else {
+                session_description(&sidecar.transcript_path, &tool).unwrap_or_default()
+            }
+        });
+    Some(RecentSession {
+        tab_id: tab_id.to_string(),
+        tool,
+        cwd: sidecar.cwd,
+        session_id: sidecar.session_id,
+        title,
+        description,
+        last_activity,
+    })
 }
 
 /// Scan the sidecar directory and return one entry per tab that currently has
@@ -258,8 +329,18 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
         cwd: String,
         session_id: String,
         transcript_path: String,
-        /// Transcript file mtime — bumped on every turn. Primary sort key for
-        /// "which session is most recently active".
+        /// Per-sidecar attention_at (ISO parsed). Used to derive the
+        /// session-wide activity timestamp below.
+        attention_at: Option<std::time::SystemTime>,
+        /// Per-sidecar started_at (ISO parsed). The MIN across siblings of
+        /// the same session_id is used as activity when no attention_at
+        /// signal exists — that keeps a row from jumping when the user
+        /// clicks it (which writes a fresh sidecar with started_at = now).
+        started_at: Option<std::time::SystemTime>,
+        /// Transcript file mtime — used as a final fallback only.
+        transcript_mtime: Option<std::time::SystemTime>,
+        /// Computed below in a propagation pass: the session-wide activity
+        /// time used for sorting.
         last_activity: std::time::SystemTime,
         /// Sidecar file mtime — bumped on SessionStart, Stop, and attention
         /// clear. Used as a tiebreaker for dedupe: when two sidecars share a
@@ -267,6 +348,11 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
         /// for the same `session_id`), the live one always has the fresher
         /// sidecar mtime, so we keep it and discard the dead one.
         sidecar_mtime: std::time::SystemTime,
+        /// `last_prompt` carried over from the sidecar — set by the
+        /// UserPromptSubmit hook on each submit. Wins over transcript-parsed
+        /// description below, since we see it before claude even writes the
+        /// message to the transcript JSONL.
+        last_prompt: Option<String>,
     }
     let mut candidates: Vec<Candidate> = Vec::new();
     for entry in entries.flatten() {
@@ -294,48 +380,84 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
         let sidecar_mtime = std::fs::metadata(&path)
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH);
-        // Activity time, in priority order:
-        //   1. `attention_at` from the sidecar — set by Stop/notify hooks on
-        //      every turn-complete and never cleared. This is the only signal
-        //      that's *invariant under resume*: opening `claude --resume X`
-        //      writes bookkeeping into the transcript (bumping its mtime) but
-        //      doesn't fire Stop, so attention_at stays put. That's exactly
-        //      what we want for ordering — only real turn completions move a
-        //      row, not reads.
-        //   2. `started_at` — for fresh sessions that haven't completed a turn.
-        //   3. transcript mtime — last-resort fallback for legacy sidecars
-        //      written before attention_at existed.
-        //   4. sidecar mtime if even the transcript is missing.
-        let activity = sidecar
-            .attention_at
-            .as_deref()
-            .and_then(parse_iso8601_z)
-            .or_else(|| {
-                if sidecar.started_at.is_empty() {
-                    None
-                } else {
-                    parse_iso8601_z(&sidecar.started_at)
-                }
-            })
-            .or_else(|| {
-                if sidecar.transcript_path.is_empty() {
-                    None
-                } else {
-                    std::fs::metadata(&sidecar.transcript_path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                }
-            })
-            .unwrap_or(sidecar_mtime);
+        // Activity inputs are captured per-sidecar here; the actual
+        // `last_activity` used for sorting is computed after the loop, where
+        // siblings sharing a session_id propagate their signals to each other.
+        let attention_at_opt = sidecar.attention_at.as_deref().and_then(parse_iso8601_z);
+        let started_at_opt = if sidecar.started_at.is_empty() {
+            None
+        } else {
+            parse_iso8601_z(&sidecar.started_at)
+        };
+        let transcript_mtime_opt = if sidecar.transcript_path.is_empty() {
+            None
+        } else {
+            std::fs::metadata(&sidecar.transcript_path)
+                .and_then(|m| m.modified())
+                .ok()
+        };
         candidates.push(Candidate {
             tab_id: stem.to_string(),
             tool,
             cwd: sidecar.cwd,
             session_id: sidecar.session_id,
             transcript_path: sidecar.transcript_path,
-            last_activity: activity,
+            attention_at: attention_at_opt,
+            started_at: started_at_opt,
+            transcript_mtime: transcript_mtime_opt,
+            last_activity: sidecar_mtime,
             sidecar_mtime,
+            last_prompt: sidecar.last_prompt,
         });
+    }
+
+    // Propagate activity signals across sibling sidecars sharing a session_id.
+    // Clicking a recent-session row spawns a new tab with a fresh tab_id and
+    // a fresh SessionStart hook firing, which writes a *second* sidecar for
+    // the same session_id with `started_at = now` and no `attention_at`. If
+    // we sorted that sidecar in isolation, its fresh started_at would push
+    // the row to the top of the list. Instead, compute one activity timestamp
+    // per session_id:
+    //   1. Max `attention_at` across siblings — a real turn-complete in any
+    //      sidecar (live or historical) bumps the session.
+    //   2. Else min `started_at` across siblings — the original creation
+    //      time, so a click-resume doesn't change the row's position.
+    //   3. Else min `transcript_mtime` across siblings.
+    //   4. Else the sidecar's own mtime.
+    use std::collections::HashMap;
+    struct SessionActivity {
+        attention_at: Option<std::time::SystemTime>,
+        started_at: Option<std::time::SystemTime>,
+        transcript_mtime: Option<std::time::SystemTime>,
+    }
+    let mut by_session: HashMap<String, SessionActivity> = HashMap::new();
+    for c in &candidates {
+        let entry = by_session
+            .entry(c.session_id.clone())
+            .or_insert(SessionActivity {
+                attention_at: None,
+                started_at: None,
+                transcript_mtime: None,
+            });
+        if let Some(at) = c.attention_at {
+            entry.attention_at = Some(entry.attention_at.map_or(at, |prev| prev.max(at)));
+        }
+        if let Some(at) = c.started_at {
+            entry.started_at = Some(entry.started_at.map_or(at, |prev| prev.min(at)));
+        }
+        if let Some(at) = c.transcript_mtime {
+            entry.transcript_mtime =
+                Some(entry.transcript_mtime.map_or(at, |prev| prev.min(at)));
+        }
+    }
+    for c in &mut candidates {
+        if let Some(activity) = by_session.get(&c.session_id) {
+            c.last_activity = activity
+                .attention_at
+                .or(activity.started_at)
+                .or(activity.transcript_mtime)
+                .unwrap_or(c.sidecar_mtime);
+        }
     }
     // Drop sessions whose transcript file was deleted — we can't resume those,
     // so showing them in the list would just produce dead clicks.
@@ -367,7 +489,18 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
         .into_iter()
         .map(|c| {
             let title = title_for(&c.cwd, &c.session_id);
-            let description = session_description(&c.transcript_path, &c.tool).unwrap_or_default();
+            // Prefer the sidecar's `last_prompt` (UserPromptSubmit hook
+            // writes it the instant the user hits enter) over re-parsing
+            // the transcript JSONL. The transcript only catches up after
+            // claude appends the message itself, which happens after the
+            // hook returns — so the sidecar value is the freshest signal
+            // of what the user just typed.
+            let description = c
+                .last_prompt
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    session_description(&c.transcript_path, &c.tool).unwrap_or_default()
+                });
             RecentSession {
                 tab_id: c.tab_id,
                 tool: c.tool,

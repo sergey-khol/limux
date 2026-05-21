@@ -64,6 +64,10 @@ pub struct WorkspaceState {
     /// the sidebar row. None for no accent.
     #[serde(default)]
     pub custom_color: Option<String>,
+    /// Whether the per-workspace session expansion (chevron in the sidebar
+    /// row) is open. Default false — collapsed.
+    #[serde(default)]
+    pub expanded: bool,
     pub layout: LayoutNodeState,
 }
 
@@ -392,6 +396,7 @@ impl AppSessionState {
                     cwd: workspace.cwd,
                     folder_path: workspace.folder_path,
                     custom_color: None,
+                    expanded: false,
                     // Legacy files only knew "workspace exists"; rehydrate a fresh terminal at the
                     // last known directory instead of pretending process state can be restored.
                     layout: LayoutNodeState::Pane(PaneState {
@@ -512,6 +517,7 @@ mod tests {
                 cwd: Some("/canonical".to_string()),
                 folder_path: Some("/canonical".to_string()),
                 custom_color: None,
+                expanded: false,
                 layout: LayoutNodeState::Pane(PaneState::fallback(Some("/canonical"))),
             }],
             ..AppSessionState::default()
@@ -613,6 +619,7 @@ mod tests {
                 cwd: Some("/tmp".to_string()),
                 folder_path: Some("/tmp".to_string()),
                 custom_color: None,
+                expanded: false,
                 layout: LayoutNodeState::Pane(PaneState::fallback(Some("/tmp"))),
             }],
             ..AppSessionState::default()
@@ -698,6 +705,7 @@ mod tests {
                 cwd: None,
                 folder_path: None,
                 custom_color: None,
+                expanded: false,
                 layout: LayoutNodeState::Pane(PaneState {
                     active_tab_id: Some("keybinds-1".to_string()),
                     tabs: vec![TabState {
