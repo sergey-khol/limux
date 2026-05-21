@@ -1381,6 +1381,7 @@ pub fn build_window(app: &adw::Application) {
 
     start_attention_watcher(&state, &window);
 
+    window.maximize();
     window.present();
 }
 
