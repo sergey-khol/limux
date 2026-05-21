@@ -95,6 +95,18 @@ pub(crate) struct AppState {
     shortcuts: Rc<ResolvedShortcutConfig>,
     stack: gtk::Stack,
     sidebar_list: gtk::ListBox,
+    /// ListBox for "command" workspaces (any tab has a `pin_command`). Lives
+    /// in its own resizable section between the main workspaces list and the
+    /// Recent Sessions panel.
+    commands_list: gtk::ListBox,
+    /// Outer container for the COMMANDS section. Hidden when there are no
+    /// command workspaces.
+    commands_section: gtk::Box,
+    /// The middle vertical Paned: commands_section (start) / recent_sessions
+    /// (end). Held so the layout helpers can reach it. The outer sidebar
+    /// paned holds workspaces (start) and this middle paned (end).
+    #[allow(dead_code)]
+    middle_paned: gtk::Paned,
     paned: gtk::Paned,
     /// Persisted pixel height of the RECENT SESSIONS section. 0 means the
     /// user hasn't dragged the inner sidebar divider yet — natural sizing
@@ -106,6 +118,14 @@ pub(crate) struct AppState {
     /// would clobber the loaded value with whatever default position GTK
     /// chose, so the save handler ignores notifications while this is false.
     recent_sessions_apply_done: Rc<Cell<bool>>,
+    /// Persisted pixel height of the entire bottom stack (COMMANDS + RECENT
+    /// SESSIONS together). Sampled as `outer_paned.alloc - outer_paned.pos`
+    /// from the outer divider, so it only changes when the user drags the
+    /// workspaces-vs-bottom divider.
+    bottom_stack_height: Rc<Cell<i32>>,
+    /// One-shot flag mirroring `recent_sessions_apply_done` for the outer
+    /// paned divider (workspaces vs. commands+recent stack).
+    bottom_stack_apply_done: Rc<Cell<bool>>,
     sidebar_animation: Option<adw::TimedAnimation>,
     sidebar_animation_epoch: u64,
     sidebar_expanded_width: i32,
@@ -367,24 +387,15 @@ fn apply_loaded_session(state: &State, loaded: LoadedSession) {
 }
 
 fn restore_active_workspace(state: &State, index: usize) {
-    let maybe_row = {
+    let clamped = {
         let s = state.borrow();
         if s.workspaces.is_empty() {
-            None
-        } else {
-            let clamped = index.min(s.workspaces.len() - 1);
-            Some((
-                clamped,
-                s.workspaces[clamped].sidebar_row.clone(),
-                s.sidebar_list.clone(),
-            ))
+            return;
         }
+        index.min(s.workspaces.len() - 1)
     };
-
-    if let Some((index, row, sidebar_list)) = maybe_row {
-        switch_workspace(state, index);
-        sidebar_list.select_row(Some(&row));
-    }
+    switch_workspace(state, clamped);
+    select_active_workspace_row(state);
 }
 
 fn apply_sidebar_state_immediately(state: &State, sidebar_state: &layout_state::SidebarState) {
@@ -393,6 +404,8 @@ fn apply_sidebar_state_immediately(state: &State, sidebar_state: &layout_state::
         s.sidebar_expanded_width = sidebar_state.width.max(SIDEBAR_WIDTH);
         s.recent_sessions_height
             .set(sidebar_state.recent_sessions_height.max(0));
+        s.bottom_stack_height
+            .set(sidebar_state.bottom_stack_height.max(0));
         let sidebar = match s.paned.start_child() {
             Some(sidebar) => sidebar,
             None => return,
@@ -421,38 +434,73 @@ fn apply_top_bar_state_immediately(state: &State, visible: bool) {
 /// The paned's allocation isn't always ready at map time, so this function
 /// reschedules itself on a short timeout if `allocation().height() == 0`,
 /// up to ~1 second total before giving up.
-fn apply_recent_sessions_height(paned: &gtk::Paned, state: &State, attempt: u32) {
-    let (stored, visible, already_done) = {
+/// Restore both sidebar dividers from the persisted heights. With
+/// `resize_end_child(false)` on both paneds, RECENT and the bottom stack
+/// stay anchored to their stored sizes — dragging the outer divider only
+/// resizes COMMANDS, dragging the middle divider only resizes RECENT.
+///
+/// Stored values use GTK's `paned.alloc - paned.position` convention:
+///   - `bottom_stack_height` = outer's end-child slot (COMMANDS+RECENT area)
+///   - `recent_sessions_height` = middle's end-child slot (just RECENT)
+fn apply_sidebar_paned_layout(
+    outer: &gtk::Paned,
+    middle: &gtk::Paned,
+    state: &State,
+    attempt: u32,
+) {
+    let (commands_visible, recent_visible, stored_bottom, stored_recent, both_done) = {
         let s = state.borrow();
         (
-            s.recent_sessions_height.get(),
+            s.commands_section.is_visible(),
             s.recent_sessions_section.is_visible(),
-            s.recent_sessions_apply_done.get(),
+            s.bottom_stack_height.get().max(0),
+            s.recent_sessions_height.get().max(0),
+            s.bottom_stack_apply_done.get() && s.recent_sessions_apply_done.get(),
         )
     };
-    if !visible || already_done {
+    if both_done {
         return;
     }
-    let height = paned.allocation().height();
-    if height <= 0 {
+    if !commands_visible && !recent_visible {
+        return;
+    }
+    let outer_height = outer.allocation().height();
+    if outer_height <= 0 {
         if attempt < 50 {
-            let paned = paned.clone();
+            let outer = outer.clone();
+            let middle = middle.clone();
             let state = state.clone();
             glib::timeout_add_local_once(std::time::Duration::from_millis(20), move || {
-                apply_recent_sessions_height(&paned, &state, attempt + 1);
+                apply_sidebar_paned_layout(&outer, &middle, &state, attempt + 1);
             });
         }
         return;
     }
-    // Allocation is ready — claim the apply slot before touching position so
-    // the position-notify handler is allowed to save subsequent user drags.
-    state.borrow().recent_sessions_apply_done.set(true);
-    if stored <= 0 {
-        return;
+    // Claim both apply slots before touching paned positions so the notify
+    // handlers can save subsequent user drags.
+    {
+        let s = state.borrow();
+        s.bottom_stack_apply_done.set(true);
+        s.recent_sessions_apply_done.set(true);
     }
-    let new_pos = (height - stored).max(40);
-    if paned.position() != new_pos {
-        paned.set_position(new_pos);
+    // Outer divider — pin the bottom stack to its stored total.
+    if stored_bottom > 0 {
+        let new_outer = (outer_height - stored_bottom).max(60);
+        if outer.position() != new_outer {
+            outer.set_position(new_outer);
+        }
+    }
+    // Middle divider — pin RECENT to its stored height.
+    // After the outer set, middle's allocated height ≈ stored_bottom, so
+    // middle.position = stored_bottom - stored_recent gives RECENT exactly
+    // its stored slot. We don't read middle.allocation() because GTK hasn't
+    // necessarily run the layout pass yet; computing from stored_bottom is
+    // equivalent and avoids a stale-allocation race.
+    if commands_visible && recent_visible && stored_bottom > 0 && stored_recent > 0 {
+        let target_middle = (stored_bottom - stored_recent).max(0);
+        if middle.position() != target_middle {
+            middle.set_position(target_middle);
+        }
     }
 }
 
@@ -496,6 +544,7 @@ fn snapshot_session_state(state: &State) -> AppSessionState {
             visible: sidebar_visible,
             width: sidebar_width,
             recent_sessions_height: s.recent_sessions_height.get(),
+            bottom_stack_height: s.bottom_stack_height.get(),
         },
         workspaces,
     })
@@ -1135,6 +1184,36 @@ pub fn build_window(app: &adw::Application) {
         sidebar_title.add_controller(drag);
     }
 
+    // Middle "COMMANDS" section. Mirrors the recent_sessions_section layout:
+    // sticky title + scrollable ListBox holding the command workspaces.
+    let commands_list = gtk::ListBox::new();
+    commands_list.set_selection_mode(gtk::SelectionMode::Single);
+    commands_list.add_css_class("navigation-sidebar");
+
+    let commands_section = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(0)
+        .margin_top(4)
+        .margin_bottom(2)
+        .build();
+    commands_section.add_css_class("limux-recent-section");
+    commands_section.set_visible(false);
+
+    let commands_title = gtk::Label::builder()
+        .label("COMMANDS")
+        .xalign(0.0)
+        .build();
+    commands_title.add_css_class("limux-recent-title");
+    commands_section.append(&commands_title);
+
+    let commands_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .vexpand(true)
+        .child(&commands_list)
+        .build();
+    commands_section.append(&commands_scroll);
+
     // Sticky-bottom "RECENT SESSIONS" section. Holds a fixed title at the top
     // and a ScrolledWindow below containing the row buttons. Populated by
     // refresh_recent_sessions_section() from the sidecar dir watcher.
@@ -1168,18 +1247,43 @@ pub fn build_window(app: &adw::Application) {
         .build();
     recent_sessions_section.append(&recent_sessions_scroll);
 
-    // Vertical paned so the user can drag the divider between workspaces and
-    // recent sessions. When the recent section is hidden, the workspaces list
-    // gets the full sidebar height.
+    // Middle paned: COMMANDS (start) vs RECENT SESSIONS (end). Held inside
+    // the outer sidebar_paned's end child so the user can drag the divider
+    // between the two bottom sections.
+    let middle_paned = gtk::Paned::builder()
+        .orientation(gtk::Orientation::Vertical)
+        // `resize_end_child(false)` pins RECENT at its stored height when the
+        // outer divider is dragged or the middle paned otherwise reallocates
+        // — COMMANDS absorbs the difference instead. This is what the user
+        // wants when widening the workspaces area: only COMMANDS shrinks,
+        // RECENT stays put.
+        .resize_start_child(true)
+        .resize_end_child(false)
+        .shrink_start_child(false)
+        .shrink_end_child(false)
+        .vexpand(true)
+        .start_child(&commands_section)
+        .end_child(&recent_sessions_section)
+        .build();
+    // middle_paned stays mapped at all times — its two children manage their
+    // own visibility, and a GtkPaned with hidden children collapses to 0px
+    // gracefully (no phantom handle). This avoids a race where
+    // recent_sessions_section becomes visible while middle_paned is still
+    // hidden, which would effectively hide RECENT inside an invisible paned.
+
+    // Outer paned: workspaces (start) vs the COMMANDS+RECENT stack (end).
+    // When both bottom sections are hidden, the workspaces list gets the
+    // full sidebar height. `resize_end_child(false)` pins the bottom stack
+    // at its stored height when the window resizes — workspaces absorbs.
     let sidebar_paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Vertical)
         .resize_start_child(true)
-        .resize_end_child(true)
+        .resize_end_child(false)
         .shrink_start_child(false)
         .shrink_end_child(false)
         .vexpand(true)
         .start_child(&sidebar_scroll)
-        .end_child(&recent_sessions_section)
+        .end_child(&middle_paned)
         .build();
 
     let sidebar = gtk::Box::builder()
@@ -1221,9 +1325,14 @@ pub fn build_window(app: &adw::Application) {
         shortcuts,
         stack: stack.clone(),
         sidebar_list: sidebar_list.clone(),
+        commands_list: commands_list.clone(),
+        commands_section: commands_section.clone(),
+        middle_paned: middle_paned.clone(),
         paned: main_paned.clone(),
         recent_sessions_height: Rc::new(Cell::new(0)),
         recent_sessions_apply_done: Rc::new(Cell::new(false)),
+        bottom_stack_height: Rc::new(Cell::new(0)),
+        bottom_stack_apply_done: Rc::new(Cell::new(false)),
         sidebar_animation: None,
         sidebar_animation_epoch: 0,
         sidebar_expanded_width: SIDEBAR_WIDTH,
@@ -1317,12 +1426,11 @@ pub fn build_window(app: &adw::Application) {
     }
 
     // Persist the inner sidebar paned divider (workspaces / recent-sessions).
-    // Only sample while the recent-sessions section is visible — when it's
-    // hidden the paned has no meaningful split. Stored as a pixel height of
-    // the bottom child so it survives sidebar-width changes.
+    // Middle paned divider (between COMMANDS and RECENT SESSIONS). Stores the
+    // height of the recent section so it survives sidebar-width changes.
     {
         let state_for_notify = state.clone();
-        sidebar_paned.connect_position_notify(move |paned| {
+        middle_paned.connect_position_notify(move |paned| {
             let alloc = paned.allocation();
             if alloc.height() <= 0 {
                 return;
@@ -1333,10 +1441,6 @@ pub fn build_window(app: &adw::Application) {
                 if !s.recent_sessions_section.is_visible() {
                     return;
                 }
-                // Suppress saves until the restore path has had its first
-                // chance to run. Otherwise GTK's default initial layout
-                // overwrites the loaded value with the natural-position
-                // height before we get to apply.
                 if !s.recent_sessions_apply_done.get() {
                     return;
                 }
@@ -1352,15 +1456,57 @@ pub fn build_window(app: &adw::Application) {
         });
     }
 
-    // Re-apply the persisted height whenever the recent-sessions section
-    // becomes mapped (initial show after sidecars exist, or after user
-    // toggles workspace). The paned's allocation isn't always ready at map
-    // time — retry on a short timeout until it is, capped to avoid spinning.
+    // Outer paned divider (between workspaces and the COMMANDS+RECENT stack).
+    // Stores the bottom-stack total height — stable across window resize
+    // because the outer paned has resize_end_child(false), so this value only
+    // changes when the user actually drags the outer divider.
     {
-        let paned = sidebar_paned.clone();
+        let state_for_notify = state.clone();
+        sidebar_paned.connect_position_notify(move |paned| {
+            let alloc = paned.allocation();
+            if alloc.height() <= 0 {
+                return;
+            }
+            let bottom = (alloc.height() - paned.position()).max(0);
+            let should_save = {
+                let s = state_for_notify.borrow();
+                if !s.commands_section.is_visible()
+                    && !s.recent_sessions_section.is_visible()
+                {
+                    return;
+                }
+                if !s.bottom_stack_apply_done.get() {
+                    return;
+                }
+                let changed = s.bottom_stack_height.get() != bottom;
+                if changed {
+                    s.bottom_stack_height.set(bottom);
+                }
+                changed
+            };
+            if should_save {
+                request_session_save(&state_for_notify);
+            }
+        });
+    }
+
+    // Re-apply the persisted divider positions whenever either section becomes
+    // mapped. Both map handlers funnel into the same function so they can't
+    // race over middle_paned's position.
+    {
+        let outer = sidebar_paned.clone();
+        let middle = middle_paned.clone();
         let state_for_map = state.clone();
         recent_sessions_section.connect_map(move |_| {
-            apply_recent_sessions_height(&paned, &state_for_map, 0);
+            apply_sidebar_paned_layout(&outer, &middle, &state_for_map, 0);
+        });
+    }
+    {
+        let outer = sidebar_paned.clone();
+        let middle = middle_paned.clone();
+        let state_for_map = state.clone();
+        commands_section.connect_map(move |_| {
+            apply_sidebar_paned_layout(&outer, &middle, &state_for_map, 0);
         });
     }
 
@@ -1372,11 +1518,13 @@ pub fn build_window(app: &adw::Application) {
     // UNLESS the click is inside the rename Entry itself.
     {
         let sl = sidebar_list.clone();
+        let cl = commands_list.clone();
         let win = window.clone();
         let click_anywhere = gtk::GestureClick::new();
         click_anywhere.set_propagation_phase(gtk::PropagationPhase::Capture);
         click_anywhere.connect_pressed(move |_, _, x, y| {
-            if let Some(entry) = find_active_rename_entry(&sl) {
+            let lists: &[&gtk::ListBox] = &[&sl, &cl];
+            if let Some(entry) = find_active_rename_entry(lists) {
                 // Translate click coords from window to the entry's coordinate space
                 if let Some((ex, ey)) = win.translate_coordinates(&entry, x, y) {
                     let alloc = entry.allocation();
@@ -1388,7 +1536,7 @@ pub fn build_window(app: &adw::Application) {
                         return; // click is inside the entry
                     }
                 }
-                commit_any_active_rename(&sl);
+                commit_any_active_rename(lists);
             }
         });
         window.add_controller(click_anywhere);
@@ -1397,10 +1545,35 @@ pub fn build_window(app: &adw::Application) {
     {
         let state = state.clone();
         sidebar_list.connect_row_selected(move |_, row| {
-            if let Some(row) = row {
-                let idx = row.index() as usize;
-                switch_workspace(&state, idx);
-            }
+            let Some(row) = row else {
+                return;
+            };
+            let (idx, commands_list) = {
+                let s = state.borrow();
+                let Some(idx) = workspace_idx_for_row(&s, row) else {
+                    return;
+                };
+                (idx, s.commands_list.clone())
+            };
+            commands_list.unselect_all();
+            switch_workspace(&state, idx);
+        });
+    }
+    {
+        let state = state.clone();
+        commands_list.connect_row_selected(move |_, row| {
+            let Some(row) = row else {
+                return;
+            };
+            let (idx, sidebar_list) = {
+                let s = state.borrow();
+                let Some(idx) = workspace_idx_for_row(&s, row) else {
+                    return;
+                };
+                (idx, s.sidebar_list.clone())
+            };
+            sidebar_list.unselect_all();
+            switch_workspace(&state, idx);
         });
     }
 
@@ -1833,6 +2006,7 @@ fn refresh_workspace_sessions(state: &State) {
         container: gtk::Box,
         live_tab_ids: Vec<String>,
         restore_expanded: bool,
+        is_command: bool,
     }
     let snapshots: Vec<WsSnapshot> = {
         let s = state.borrow();
@@ -1845,6 +2019,7 @@ fn refresh_workspace_sessions(state: &State) {
                 container: ws.sessions_box.clone(),
                 live_tab_ids: pane::workspace_tab_ids(&ws.root),
                 restore_expanded: ws.restore_expanded.replace(false),
+                is_command: is_command_workspace(ws),
             })
             .collect()
     };
@@ -1852,6 +2027,17 @@ fn refresh_workspace_sessions(state: &State) {
     for snap in &snapshots {
         while let Some(child) = snap.container.first_child() {
             snap.container.remove(&child);
+        }
+
+        // Command workspaces don't show the agent-session expander — they're
+        // for pinned-command tabs, not Claude/Codex sessions.
+        if snap.is_command {
+            snap.expander.set_visible(false);
+            if snap.expander.is_active() {
+                snap.expander.set_active(false);
+            }
+            snap.revealer.set_reveal_child(false);
+            continue;
         }
 
         // Build per-workspace rows directly from live tab_ids. For each tab
@@ -1993,16 +2179,6 @@ fn build_recent_session_row(
         .child(&row)
         .has_frame(false)
         .hexpand(true)
-        .tooltip_text(&format!(
-            "{}\n{}\n{}",
-            session.title,
-            session.cwd,
-            if session.description.is_empty() {
-                "(no prompts yet)".to_string()
-            } else {
-                session.description.clone()
-            }
-        ))
         .build();
     button.add_css_class("limux-recent-row");
 
@@ -3517,13 +3693,70 @@ fn clamp_workspace_insert_index_for_pinning(
     }
 }
 
+fn is_command_workspace(workspace: &Workspace) -> bool {
+    pane::workspace_has_pinned_command(&workspace.root)
+}
+
+/// Rebuild the two sidebar ListBoxes from `state.workspaces`. Regular
+/// workspaces go into `sidebar_list`; command workspaces (any tab with a
+/// `pin_command`) go into `commands_list`. The COMMANDS section is hidden
+/// when no command workspaces exist; the middle paned hides when both
+/// COMMANDS and RECENT SESSIONS are hidden.
 fn sync_sidebar_row_order(state: &mut AppState) {
-    while let Some(child) = state.sidebar_list.first_child() {
+    let mut row = state.sidebar_list.first_child();
+    while let Some(child) = row {
+        let next = child.next_sibling();
         state.sidebar_list.remove(&child);
+        row = next;
     }
+    let mut row = state.commands_list.first_child();
+    while let Some(child) = row {
+        let next = child.next_sibling();
+        state.commands_list.remove(&child);
+        row = next;
+    }
+    let mut has_commands = false;
     for workspace in &state.workspaces {
-        state.sidebar_list.append(&workspace.sidebar_row);
+        if is_command_workspace(workspace) {
+            state.commands_list.append(&workspace.sidebar_row);
+            has_commands = true;
+        } else {
+            state.sidebar_list.append(&workspace.sidebar_row);
+        }
     }
+    state.commands_section.set_visible(has_commands);
+}
+
+/// Find the workspace index whose sidebar_row matches the given row, across
+/// both ListBoxes. Used by selection handlers since the per-list `row.index()`
+/// no longer maps directly to `state.workspaces` after the split.
+fn workspace_idx_for_row(state: &AppState, row: &gtk::ListBoxRow) -> Option<usize> {
+    state
+        .workspaces
+        .iter()
+        .position(|w| w.sidebar_row == *row)
+}
+
+/// Programmatic counterpart to user-driven selection. Selects the active
+/// workspace's row on the right ListBox and clears any selection on the other
+/// list, so there's never a stale highlight visible on both sides. Drops the
+/// state borrow before calling `select_row` so the signal handler (which also
+/// borrows state) can reenter safely.
+fn select_active_workspace_row(state: &State) {
+    let (target_list, other_list, row_to_select) = {
+        let s = state.borrow();
+        let Some(ws) = s.workspaces.get(s.active_idx) else {
+            return;
+        };
+        let row = ws.sidebar_row.clone();
+        if is_command_workspace(ws) {
+            (s.commands_list.clone(), s.sidebar_list.clone(), row)
+        } else {
+            (s.sidebar_list.clone(), s.commands_list.clone(), row)
+        }
+    };
+    other_list.unselect_all();
+    target_list.select_row(Some(&row_to_select));
 }
 
 fn set_workspace_favorite_visual(workspace: &Workspace) {
@@ -3611,8 +3844,8 @@ fn set_workspace_color(state: &State, workspace_id: &str, color: Option<String>)
     request_session_save(state);
 }
 
-/// Find an active rename Entry in the sidebar (if any).
-fn find_active_rename_entry(sidebar_list: &gtk::ListBox) -> Option<gtk::Entry> {
+/// Find an active rename Entry in either sidebar list (if any).
+fn find_active_rename_entry(lists: &[&gtk::ListBox]) -> Option<gtk::Entry> {
     fn find_entry(widget: &gtk::Widget) -> Option<gtk::Entry> {
         if let Some(entry) = widget.downcast_ref::<gtk::Entry>() {
             return Some(entry.clone());
@@ -3626,39 +3859,22 @@ fn find_active_rename_entry(sidebar_list: &gtk::ListBox) -> Option<gtk::Entry> {
         }
         None
     }
-    let mut row = sidebar_list.first_child();
-    while let Some(r) = row {
-        if let Some(entry) = find_entry(&r) {
-            return Some(entry);
+    for list in lists {
+        let mut row = list.first_child();
+        while let Some(r) = row {
+            if let Some(entry) = find_entry(&r) {
+                return Some(entry);
+            }
+            row = r.next_sibling();
         }
-        row = r.next_sibling();
     }
     None
 }
 
-/// Find any active rename Entry in the sidebar and trigger its activate signal to commit.
-fn commit_any_active_rename(sidebar_list: &gtk::ListBox) {
-    let mut row = sidebar_list.first_child();
-    while let Some(r) = row {
-        // Walk into the row's children to find a gtk::Entry
-        fn find_entry(widget: &gtk::Widget) -> Option<gtk::Entry> {
-            if let Some(entry) = widget.downcast_ref::<gtk::Entry>() {
-                return Some(entry.clone());
-            }
-            let mut child = widget.first_child();
-            while let Some(c) = child {
-                if let Some(entry) = find_entry(&c) {
-                    return Some(entry);
-                }
-                child = c.next_sibling();
-            }
-            None
-        }
-        if let Some(entry) = find_entry(&r) {
-            entry.emit_activate();
-            return;
-        }
-        row = r.next_sibling();
+/// Find any active rename Entry in either sidebar list and trigger its activate signal to commit.
+fn commit_any_active_rename(lists: &[&gtk::ListBox]) {
+    if let Some(entry) = find_active_rename_entry(lists) {
+        entry.emit_activate();
     }
 }
 
@@ -3760,7 +3976,7 @@ fn reorder_workspace_by_id(
     target_id: &str,
     drop_below: bool,
 ) -> bool {
-    let (sidebar_list, row_to_select) = {
+    {
         let mut s = state.borrow_mut();
         let Some(source_idx) = s
             .workspaces
@@ -3821,23 +4037,15 @@ fn reorder_workspace_by_id(
         }
 
         sync_sidebar_row_order(&mut s);
-        let row_to_select = s
-            .workspaces
-            .get(s.active_idx)
-            .map(|workspace| workspace.sidebar_row.clone());
-        (s.sidebar_list.clone(), row_to_select)
-    };
-
-    if let Some(row) = row_to_select {
-        sidebar_list.select_row(Some(&row));
     }
+    select_active_workspace_row(state);
     request_session_save(state);
 
     true
 }
 
 fn toggle_workspace_favorite(state: &State, workspace_id: &str) {
-    let (sidebar_list, row_to_select) = {
+    {
         let mut s = state.borrow_mut();
         let Some(idx) = s
             .workspaces
@@ -3871,16 +4079,8 @@ fn toggle_workspace_favorite(state: &State, workspace_id: &str) {
         }
 
         sync_sidebar_row_order(&mut s);
-        let row_to_select = s
-            .workspaces
-            .get(s.active_idx)
-            .map(|workspace| workspace.sidebar_row.clone());
-        (s.sidebar_list.clone(), row_to_select)
-    };
-
-    if let Some(row) = row_to_select {
-        sidebar_list.select_row(Some(&row));
     }
+    select_active_workspace_row(state);
     request_session_save(state);
 }
 
@@ -4094,10 +4294,8 @@ fn create_workspace_for_tab(state: &State, payload: &str) -> bool {
         app_state.stack.set_visible_child_name(&stack_name);
     }
 
-    {
-        let sidebar_list = state.borrow().sidebar_list.clone();
-        sidebar_list.select_row(Some(&row_clone));
-    }
+    let _ = &row_clone;
+    select_active_workspace_row(state);
 
     if pane::move_tab_to_pane(&source_pane, tab_id, &pane.clone().upcast()) {
         request_session_save(state);
@@ -4214,25 +4412,16 @@ fn install_workspace_row_interactions(
                         if drop_handled.get() {
                             return;
                         }
-                        let (target_idx, sidebar_row, sidebar_list) = {
+                        let target_idx = {
                             let app_state = state.borrow();
-                            let idx = app_state
+                            app_state
                                 .workspaces
                                 .iter()
-                                .position(|workspace| workspace.id == target_workspace_id);
-                            let sidebar_row = idx.and_then(|idx| {
-                                app_state
-                                    .workspaces
-                                    .get(idx)
-                                    .map(|workspace| workspace.sidebar_row.clone())
-                            });
-                            (idx, sidebar_row, app_state.sidebar_list.clone())
+                                .position(|workspace| workspace.id == target_workspace_id)
                         };
                         if let Some(target_idx) = target_idx {
                             switch_workspace(&state, target_idx);
-                        }
-                        if let Some(sidebar_row) = sidebar_row {
-                            sidebar_list.select_row(Some(&sidebar_row));
+                            select_active_workspace_row(&state);
                         }
                     },
                 );
@@ -4362,17 +4551,7 @@ fn run_pinned_commands_in_workspace(state: &State, workspace_id: &str) {
     // switch_workspace changes active_idx and the stack's visible child, but
     // does not touch the sidebar ListBox selection — sync it so the
     // highlighted row matches the workspace we just switched to.
-    // Important: select_row() emits row-selected synchronously, whose handler
-    // calls state.borrow_mut(), so we must release our borrow first.
-    let selection = {
-        let s = state.borrow();
-        s.workspaces
-            .get(target_idx)
-            .map(|w| (s.sidebar_list.clone(), w.sidebar_row.clone()))
-    };
-    if let Some((sidebar_list, row)) = selection {
-        sidebar_list.select_row(Some(&row));
-    }
+    select_active_workspace_row(state);
 
     let state_clone = state.clone();
     let workspace_id = workspace_id.to_string();
@@ -4403,19 +4582,49 @@ fn workspace_root(state: &State, workspace_id: &str) -> Option<gtk::Widget> {
 /// has at least one tab with a saved pin_command. Called whenever pin_command
 /// state changes (pin/unpin/edit) and once per workspace at restore time.
 pub(crate) fn refresh_workspace_sidebar_controls(state: &State, workspace_id: &str) {
-    let s = state.borrow();
-    let Some(workspace) = s.workspaces.iter().find(|w| w.id == workspace_id) else {
-        return;
+    // Track the previous section assignment so we only reorder rows when the
+    // workspace actually moves between the Regular and Commands sections.
+    let needs_reorder = {
+        let s = state.borrow();
+        let Some(workspace) = s.workspaces.iter().find(|w| w.id == workspace_id) else {
+            return;
+        };
+        let has_pinned = pane::workspace_has_pinned_command(&workspace.root);
+        workspace.claude_button.set_visible(!has_pinned);
+        workspace.codex_button.set_visible(!has_pinned);
+        workspace.idea_button.set_visible(!has_pinned);
+        workspace.power_button.set_visible(has_pinned);
+        if !has_pinned && workspace.power_button.is_active() {
+            // Workspace lost its last pin_command — no commands to control any
+            // more. Reset the toggle so re-pinning starts in the OFF position.
+            workspace.power_button.set_active(false);
+        }
+        if has_pinned {
+            // Command workspaces don't participate in the per-workspace agent
+            // session expander — hide the chevron and collapse the drawer.
+            workspace.expander_button.set_visible(false);
+            if workspace.expander_button.is_active() {
+                workspace.expander_button.set_active(false);
+            }
+            workspace.sessions_revealer.set_reveal_child(false);
+        }
+        // Detect whether the row currently lives in the list it should belong
+        // to. If not, the workspace just transitioned across the divider —
+        // re-route it via sync_sidebar_row_order.
+        let row = &workspace.sidebar_row;
+        let in_commands_list = row
+            .parent()
+            .and_then(|p| p.downcast::<gtk::ListBox>().ok())
+            .map(|list| list == s.commands_list)
+            .unwrap_or(false);
+        has_pinned != in_commands_list
     };
-    let has_pinned = pane::workspace_has_pinned_command(&workspace.root);
-    workspace.claude_button.set_visible(!has_pinned);
-    workspace.codex_button.set_visible(!has_pinned);
-    workspace.idea_button.set_visible(!has_pinned);
-    workspace.power_button.set_visible(has_pinned);
-    if !has_pinned && workspace.power_button.is_active() {
-        // Workspace lost its last pin_command — no commands to control any
-        // more. Reset the toggle so re-pinning starts in the OFF position.
-        workspace.power_button.set_active(false);
+    if needs_reorder {
+        {
+            let mut s = state.borrow_mut();
+            sync_sidebar_row_order(&mut s);
+        }
+        select_active_workspace_row(state);
     }
 }
 
@@ -4710,13 +4919,8 @@ fn handle_control_command(state: &State, command: ControlCommand) {
                 return;
             };
 
-            let row = {
-                let app_state = state.borrow();
-                app_state.workspaces[index].sidebar_row.clone()
-            };
-            let sidebar_list = state.borrow().sidebar_list.clone();
             switch_workspace(state, index);
-            sidebar_list.select_row(Some(&row));
+            select_active_workspace_row(state);
 
             let result = {
                 let app_state = state.borrow();
@@ -4928,7 +5132,7 @@ fn add_workspace_from_state(state: &State, workspace: &WorkspaceState) {
     refresh_workspace_sidebar_controls(state, &workspace_id_for_refresh);
 
     stack.set_visible_child_name(&stack_name);
-    sidebar_list.select_row(Some(&row));
+    select_active_workspace_row(state);
 }
 
 /// Create a PaneWidget wired up with callbacks for a specific workspace.
@@ -5107,7 +5311,11 @@ fn close_workspace_by_id_internal(
 
     let ws = s.workspaces.remove(idx);
     s.stack.remove(&ws.root);
-    s.sidebar_list.remove(&ws.sidebar_row);
+    if let Some(parent) = ws.sidebar_row.parent() {
+        if let Ok(list) = parent.downcast::<gtk::ListBox>() {
+            list.remove(&ws.sidebar_row);
+        }
+    }
 
     if s.workspaces.is_empty() {
         s.active_idx = 0;
@@ -5133,11 +5341,15 @@ fn close_workspace_by_id_internal(
     let stack_name = format!("ws-{}", s.workspaces[new_idx].id);
     s.stack.set_visible_child_name(&stack_name);
 
-    let row = s.workspaces[new_idx].sidebar_row.clone();
-    let sidebar_list = s.sidebar_list.clone();
     drop(s);
 
-    sidebar_list.select_row(Some(&row));
+    // Removing a workspace may have emptied the COMMANDS section. Rebuild
+    // both lists so the section visibility reflects the new state.
+    {
+        let mut s = state.borrow_mut();
+        sync_sidebar_row_order(&mut s);
+    }
+    select_active_workspace_row(state);
     if persist {
         request_session_save(state);
     }
@@ -5191,21 +5403,16 @@ fn switch_workspace(state: &State, idx: usize) {
 }
 
 fn cycle_workspace(state: &State, direction: i32) {
-    let (new_idx, row, sidebar_list) = {
+    let new_idx = {
         let s = state.borrow();
         let len = s.workspaces.len();
         if len <= 1 {
             return;
         }
-        let new_idx = ((s.active_idx as i32 + direction).rem_euclid(len as i32)) as usize;
-        (
-            new_idx,
-            s.workspaces[new_idx].sidebar_row.clone(),
-            s.sidebar_list.clone(),
-        )
+        ((s.active_idx as i32 + direction).rem_euclid(len as i32)) as usize
     };
     switch_workspace(state, new_idx);
-    sidebar_list.select_row(Some(&row));
+    select_active_workspace_row(state);
 }
 
 fn focus_workspace_entrypoint(root: &gtk::Widget) {

@@ -35,6 +35,12 @@ pub struct SidebarState {
     /// the divider yet. Set when the user drags the inner vertical paned.
     #[serde(default)]
     pub recent_sessions_height: i32,
+    /// Pixel height of the entire bottom stack (COMMANDS + RECENT SESSIONS
+    /// together) inside the sidebar. Stable across window resizes thanks to
+    /// `resize_end_child(false)` on the outer paned — only changes when the
+    /// user drags the outer divider. 0 means natural sizing.
+    #[serde(default, alias = "commands_section_height")]
+    pub bottom_stack_height: i32,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
@@ -167,6 +173,7 @@ impl Default for SidebarState {
             visible: default_sidebar_visible(),
             width: default_sidebar_width(),
             recent_sessions_height: 0,
+            bottom_stack_height: 0,
         }
     }
 }
