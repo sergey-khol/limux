@@ -896,6 +896,28 @@ row:selected .limux-ws-claude-btn.limux-ws-attention,
 row:selected .limux-ws-codex-btn.limux-ws-attention {
     color: #3584e4;
 }
+/* Tone down the colored brand icons on the workspace rows so they don't
+ * out-shout the workspace name. Full color returns on hover, when the row
+ * is selected, or when the attention class is set. The recent-sessions
+ * rows keep the icons at full color/opacity — they read as tool-tags next
+ * to the title rather than as actionable buttons. */
+.limux-ws-claude-btn image,
+.limux-ws-codex-btn image,
+.limux-ws-idea-btn image {
+    filter: saturate(0.55);
+    opacity: 0.8;
+}
+.limux-ws-claude-btn:hover image,
+.limux-ws-codex-btn:hover image,
+.limux-ws-idea-btn:hover image,
+row:selected .limux-ws-claude-btn image,
+row:selected .limux-ws-codex-btn image,
+row:selected .limux-ws-idea-btn image,
+.limux-ws-claude-btn.limux-ws-attention image,
+.limux-ws-codex-btn.limux-ws-attention image {
+    filter: none;
+    opacity: 1;
+}
 "#;
 
 const CONTENT_BACKGROUND_RGB: (u8, u8, u8) = (23, 23, 23);
@@ -1515,8 +1537,8 @@ fn build_recent_session_row(
         .build();
 
     let icon_name = match session.tool.as_str() {
-        "codex" => "limux-codex-symbolic",
-        _ => "limux-claude-symbolic",
+        "codex" => "limux-codex-color",
+        _ => "limux-claude-color",
     };
     let icon = gtk::Image::from_icon_name(icon_name);
     icon.set_pixel_size(16);
@@ -2674,7 +2696,7 @@ fn build_sidebar_row(
     name_label.add_css_class("limux-ws-name");
 
     let claude_button = gtk::Button::builder()
-        .icon_name("limux-claude-symbolic")
+        .icon_name("limux-claude-color")
         .has_frame(false)
         .build();
     claude_button.add_css_class("flat");
@@ -2685,7 +2707,7 @@ fn build_sidebar_row(
     claude_button.set_tooltip_text(Some("New Claude Code session in this workspace"));
 
     let codex_button = gtk::Button::builder()
-        .icon_name("limux-codex-symbolic")
+        .icon_name("limux-codex-color")
         .has_frame(false)
         .build();
     codex_button.add_css_class("flat");
@@ -2696,7 +2718,7 @@ fn build_sidebar_row(
     codex_button.set_tooltip_text(Some("New Codex session in this workspace"));
 
     let idea_button = gtk::Button::builder()
-        .icon_name("limux-idea-symbolic")
+        .icon_name("limux-idea-color")
         .has_frame(false)
         .build();
     idea_button.add_css_class("flat");
