@@ -966,34 +966,63 @@ row:selected .limux-ws-path {
     color: alpha(@window_fg_color, 0.5);
     font-size: 11px;
 }
-/* Recent-row tool icon: dim by default; turns blue (same accent as the
- * sidebar workspace buttons) when the session has an unread turn-complete. */
+/* Recent-row tool icon: dim by default. Brightens to full color when the
+ * containing row has attention or working state — see the descendant
+ * brightness rules below. */
 .limux-recent-row-icon {
     color: alpha(@window_fg_color, 0.6);
 }
-.limux-recent-row-icon.limux-ws-attention {
-    color: #3584e4;
+/* Sidebar workspace top-row strip + Recent Sessions row: soft background
+ * tint when any tab in this workspace / this session has unread
+ * turn-complete (blue) or an in-flight prompt (orange). Working wins
+ * via source order when both apply — "active right now" beats "missed
+ * earlier". A class on `color:` doesn't recolor the brand icons
+ * (they're PNG-style SVGs with hardcoded fills), so we paint a
+ * background tint instead and boost icon brightness as a secondary
+ * signal.
+ *
+ * Sidebar: the class lives on the `ListBoxRow`, but we tint only the
+ * top horizontal strip (name + icons) — not the whole row, which would
+ * also paint behind the path label, notify label, and expanded
+ * per-workspace session list. Recent Sessions rows are single-line
+ * buttons so the class tints them directly. */
+row.limux-ws-attention .limux-ws-top-row,
+.limux-recent-row.limux-ws-attention {
+    background-color: rgba(53, 132, 228, 0.16);
+    border-radius: 6px;
 }
-/* Sidebar Claude/Codex buttons turn blue when the agent finished a turn in
- * a tab whose workspace is not currently focused. Cleared when the user
- * switches to that workspace. */
-.limux-ws-claude-btn.limux-ws-attention,
-.limux-ws-codex-btn.limux-ws-attention {
-    color: #3584e4;
+row.limux-ws-working .limux-ws-top-row,
+.limux-recent-row.limux-ws-working {
+    background-color: rgba(229, 165, 10, 0.18);
+    border-radius: 6px;
 }
-.limux-ws-claude-btn.limux-ws-attention:hover,
-.limux-ws-codex-btn.limux-ws-attention:hover {
-    color: #62a0ea;
-}
-row:selected .limux-ws-claude-btn.limux-ws-attention,
-row:selected .limux-ws-codex-btn.limux-ws-attention {
-    color: #3584e4;
+/* When a workspace / recent row is in either state, undim its agent
+ * icons (the default `saturate(0.55) opacity 0.8` style would otherwise
+ * make the brand color look muddy against a tinted background). */
+row.limux-ws-attention .limux-ws-claude-btn image,
+row.limux-ws-attention .limux-ws-codex-btn image,
+row.limux-ws-working .limux-ws-claude-btn image,
+row.limux-ws-working .limux-ws-codex-btn image,
+.limux-recent-row.limux-ws-attention .limux-recent-row-icon,
+.limux-recent-row.limux-ws-working .limux-recent-row-icon {
+    filter: none;
+    opacity: 1;
 }
 /* Tone down the colored brand icons on the workspace rows so they don't
  * out-shout the workspace name. Full color returns on hover, when the row
  * is selected, or when the attention class is set. The recent-sessions
  * rows keep the icons at full color/opacity — they read as tool-tags next
  * to the title rather than as actionable buttons. */
+.limux-ws-claude-btn,
+.limux-ws-codex-btn,
+.limux-ws-idea-btn {
+    min-width: 0;
+    min-height: 0;
+    padding: 0 4px;
+}
+.limux-ws-idea-btn {
+    margin-left: 6px;
+}
 .limux-ws-claude-btn image,
 .limux-ws-codex-btn image,
 .limux-ws-idea-btn image {
@@ -1622,6 +1651,7 @@ pub fn build_window(app: &adw::Application) {
 /// pending agent turn-complete event. Cleared when the user switches to that
 /// workspace.
 const ATTENTION_CSS_CLASS: &str = "limux-ws-attention";
+const WORKING_CSS_CLASS: &str = "limux-ws-working";
 
 /// Wire the sidebar attention highlight + recent sessions list to native
 /// event sources:
@@ -1810,15 +1840,27 @@ fn refresh_recent_sessions_section(state: &State) {
         }
     }
 
-    // Pull the current attention set so we can paint each row's icon blue if
-    // its tab has an unread turn-complete. We read AFTER reconcile has run
-    // (see on_sidecar_dir_changed), so the active+focused workspace's tabs
-    // have already been silently cleared and won't show as unread.
-    let unread: std::collections::HashSet<String> =
-        crate::limux_tab_sidecar::read_attention_entries()
-            .into_iter()
-            .map(|e| e.tab_id)
-            .collect();
+    // Pull the current agent-state set so we can tint each row's icon. One
+    // read; partition into "unread" (turn complete, blue pill) and "working"
+    // (prompt in flight, orange pill). We read AFTER reconcile has run (see
+    // on_sidecar_dir_changed), so the active+focused workspace's tabs have
+    // already been silently cleared and won't show as unread.
+    let (unread, working): (
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    ) = {
+        let mut unread = std::collections::HashSet::new();
+        let mut working = std::collections::HashSet::new();
+        for entry in crate::limux_tab_sidecar::read_attention_entries() {
+            if entry.attention {
+                unread.insert(entry.tab_id.clone());
+            }
+            if entry.state.as_deref() == Some("working") {
+                working.insert(entry.tab_id);
+            }
+        }
+        (unread, working)
+    };
 
     // Snapshot per-workspace info for the "Workspace / Tab" title rewrite
     // below. We hold the borrow only long enough to clone names + root widget
@@ -1928,10 +1970,12 @@ fn refresh_recent_sessions_section(state: &State) {
 
     for (session, markup) in sessions.into_iter().zip(titles_markup.into_iter()) {
         let is_unread = unread.contains(&session.tab_id);
+        let is_working = working.contains(&session.tab_id);
         rows.append(&build_recent_session_row(
             state,
             &session,
             is_unread,
+            is_working,
             markup.as_deref(),
         ));
     }
@@ -1992,11 +2036,25 @@ fn pick_best_live_owner(
 }
 
 fn refresh_workspace_sessions(state: &State) {
-    let unread: std::collections::HashSet<String> =
-        crate::limux_tab_sidecar::read_attention_entries()
-            .into_iter()
-            .map(|e| e.tab_id)
-            .collect();
+    // Mirror of the partition in refresh_recent_sessions_section: one read,
+    // split into "unread" (turn complete) and "working" (prompt in flight)
+    // so both panels show the same per-tab agent status.
+    let (unread, working): (
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    ) = {
+        let mut unread = std::collections::HashSet::new();
+        let mut working = std::collections::HashSet::new();
+        for entry in crate::limux_tab_sidecar::read_attention_entries() {
+            if entry.attention {
+                unread.insert(entry.tab_id.clone());
+            }
+            if entry.state.as_deref() == Some("working") {
+                working.insert(entry.tab_id);
+            }
+        }
+        (unread, working)
+    };
 
     // Read the cached pool. Provides session-level metadata (description =
     // ai-title / last-prompt, and last_activity computed with sibling
@@ -2121,10 +2179,12 @@ fn refresh_workspace_sessions(state: &State) {
                     glib::markup_escape_text(&row.title)
                 )
             });
+            let is_working = working.contains(&row.tab_id);
             snap.container.append(&build_recent_session_row(
                 state,
                 &row,
                 is_unread,
+                is_working,
                 markup.as_deref(),
             ));
         }
@@ -2138,6 +2198,7 @@ fn build_recent_session_row(
     state: &State,
     session: &crate::limux_tab_sidecar::RecentSession,
     unread: bool,
+    working: bool,
     title_markup: Option<&str>,
 ) -> gtk::Button {
     let row = gtk::Box::builder()
@@ -2152,9 +2213,6 @@ fn build_recent_session_row(
     let icon = gtk::Image::from_icon_name(icon_name);
     icon.set_pixel_size(16);
     icon.add_css_class("limux-recent-row-icon");
-    if unread {
-        icon.add_css_class(ATTENTION_CSS_CLASS);
-    }
     row.append(&icon);
 
     let labels = gtk::Box::builder()
@@ -2199,6 +2257,12 @@ fn build_recent_session_row(
         .hexpand(true)
         .build();
     button.add_css_class("limux-recent-row");
+    if unread {
+        button.add_css_class(ATTENTION_CSS_CLASS);
+    }
+    if working {
+        button.add_css_class(WORKING_CSS_CLASS);
+    }
 
     let state_weak = Rc::downgrade(state);
     let tab_id = session.tab_id.clone();
@@ -2360,10 +2424,14 @@ fn reconcile_attention_highlight(
 ) {
     use std::collections::HashMap;
 
-    // tab_id -> tool (claude/codex)
-    let mut by_tab: HashMap<String, String> = HashMap::with_capacity(attention.len());
+    // tab_id -> (attention, working). One entry per sidecar that has either
+    // attention=true or state=="working" — read_attention_entries already
+    // filtered out idle sidecars. We no longer need the tool — the whole
+    // workspace row gets the tint, agnostic of which agent flagged it.
+    let mut by_tab: HashMap<String, (bool, bool)> = HashMap::with_capacity(attention.len());
     for entry in attention {
-        by_tab.insert(entry.tab_id, entry.tool);
+        let working = entry.state.as_deref() == Some("working");
+        by_tab.insert(entry.tab_id, (entry.attention, working));
     }
 
     let window_focused = window.is_active();
@@ -2372,40 +2440,37 @@ fn reconcile_attention_highlight(
 
     // Tab IDs whose attention should be cleared this tick (their workspace is
     // active + focused). Collected here, applied after we drop the state borrow
-    // so we don't hold it across IO.
+    // so we don't hold it across IO. Working state is NOT cleared on focus —
+    // the indicator stays until the agent's Stop hook flips it to idle.
     let mut to_clear: Vec<String> = Vec::new();
 
     for (idx, ws) in s.workspaces.iter().enumerate() {
         let tab_ids = pane::workspace_tab_ids(&ws.root);
-        let mut claude_attn = false;
-        let mut codex_attn = false;
+        let mut row_attn = false;
+        let mut row_working = false;
         for tab_id in &tab_ids {
-            if let Some(tool) = by_tab.get(tab_id) {
-                match tool.as_str() {
-                    "codex" => codex_attn = true,
-                    _ => claude_attn = true,
-                }
+            if let Some((attention, working)) = by_tab.get(tab_id) {
+                row_attn |= *attention;
+                row_working |= *working;
             }
         }
 
         let is_active_focused = idx == active_idx && window_focused;
         if is_active_focused {
-            // Don't highlight; instead clear any pending attention for this
-            // workspace's tabs so the next visit doesn't flash blue.
+            // Silently clear pending attention for this workspace's tabs so
+            // the next visit doesn't flash blue. Working keeps painting —
+            // user might be on a different tab of the same workspace and
+            // still wants the badge.
             for tab_id in &tab_ids {
-                if by_tab.contains_key(tab_id) {
+                if by_tab.get(tab_id).is_some_and(|(a, _)| *a) {
                     to_clear.push(tab_id.clone());
                 }
             }
-            if ws.claude_button.has_css_class(ATTENTION_CSS_CLASS) {
-                ws.claude_button.remove_css_class(ATTENTION_CSS_CLASS);
-            }
-            if ws.codex_button.has_css_class(ATTENTION_CSS_CLASS) {
-                ws.codex_button.remove_css_class(ATTENTION_CSS_CLASS);
-            }
+            apply_row_class(&ws.sidebar_row, ATTENTION_CSS_CLASS, false);
+            apply_row_class(&ws.sidebar_row, WORKING_CSS_CLASS, row_working);
         } else {
-            apply_attention_class(&ws.claude_button, claude_attn);
-            apply_attention_class(&ws.codex_button, codex_attn);
+            apply_row_class(&ws.sidebar_row, ATTENTION_CSS_CLASS, row_attn);
+            apply_row_class(&ws.sidebar_row, WORKING_CSS_CLASS, row_working);
         }
     }
     drop(s);
@@ -2415,12 +2480,12 @@ fn reconcile_attention_highlight(
     }
 }
 
-fn apply_attention_class(button: &gtk::Button, on: bool) {
-    let has = button.has_css_class(ATTENTION_CSS_CLASS);
+fn apply_row_class<W: gtk::prelude::WidgetExt>(widget: &W, class: &str, on: bool) {
+    let has = widget.has_css_class(class);
     if on && !has {
-        button.add_css_class(ATTENTION_CSS_CLASS);
+        widget.add_css_class(class);
     } else if !on && has {
-        button.remove_css_class(ATTENTION_CSS_CLASS);
+        widget.remove_css_class(class);
     }
 }
 
@@ -3391,6 +3456,7 @@ fn build_sidebar_row(name: &str, folder_path: Option<&str>) -> SidebarRowWidgets
     power_button.set_visible(false);
 
     let top_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    top_row.add_css_class("limux-ws-top-row");
     top_row.append(&expander_button);
     top_row.append(&notify_dot);
     top_row.append(&name_label);

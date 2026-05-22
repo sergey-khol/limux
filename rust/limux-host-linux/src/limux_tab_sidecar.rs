@@ -50,15 +50,29 @@ struct Sidecar {
     /// waiting for the Stop hook. Truncated to ~500 chars by the hook.
     #[serde(default)]
     last_prompt: Option<String>,
+    /// Coarse agent activity: `"working"` (prompt submitted, no Stop yet),
+    /// `"idle"` (between turns / session start / session end), or absent
+    /// (legacy sidecars before this field existed). Used to drive an
+    /// "agent is currently running" indicator on the sidebar, separate
+    /// from `attention` (which is the "unread turn-complete" badge).
+    #[serde(default)]
+    state: Option<String>,
 }
 
-/// Per-tab attention status snapshot used by the sidebar highlight logic.
-/// Built from the sidecar files in `~/.config/limux-tabs/`.
+/// Per-tab agent state snapshot used by the sidebar highlight logic.
+/// Built from the sidecar files in `~/.config/limux-tabs/`. One entry per
+/// sidecar that has either `attention=true` OR a non-idle `state` —
+/// idle/missing state is the default and needs no visual.
 #[derive(Debug, Clone)]
 pub struct AttentionEntry {
     pub tab_id: String,
-    /// "claude" or "codex"; legacy sidecars without the field are treated as "claude".
-    pub tool: String,
+    /// True when the agent finished a turn and the user hasn't focused this
+    /// workspace since. Cleared by `clear_attention` from the GTK side.
+    pub attention: bool,
+    /// `"working"` while a prompt is being answered. Set by `UserPromptSubmit`
+    /// hooks, cleared (to `"idle"`) by `Stop` / `SessionEnd` / `SessionStart`.
+    /// None for legacy sidecars predating the field.
+    pub state: Option<String>,
 }
 
 /// One entry in the "Recent Sessions" sidebar section. Built from the sidecar
@@ -207,8 +221,12 @@ pub fn session_for_tab(tab_id: &str) -> Option<RecentSession> {
     })
 }
 
-/// Scan the sidecar directory and return one entry per tab that currently has
-/// `attention: true`. Best-effort: malformed or unreadable sidecars are skipped.
+/// Scan the sidecar directory and return one entry per tab whose sidecar
+/// carries any actionable agent state — either `attention: true` (the agent
+/// finished a turn the user hasn't seen) or `state == "working"` (a prompt
+/// is currently being answered). Sidecars in the default idle state are
+/// skipped so callers don't pay for tabs that need no badge. Best-effort:
+/// malformed or unreadable sidecars are silently skipped.
 pub fn read_attention_entries() -> Vec<AttentionEntry> {
     let Some(dir) = sidecar_dir() else {
         return Vec::new();
@@ -232,17 +250,14 @@ pub fn read_attention_entries() -> Vec<AttentionEntry> {
         let Ok(sidecar) = serde_json::from_slice::<Sidecar>(&bytes) else {
             continue;
         };
-        if !sidecar.attention {
+        let is_working = sidecar.state.as_deref() == Some("working");
+        if !sidecar.attention && !is_working {
             continue;
         }
-        let tool = if sidecar.tool.is_empty() {
-            "claude".to_string()
-        } else {
-            sidecar.tool
-        };
         out.push(AttentionEntry {
             tab_id: stem.to_string(),
-            tool,
+            attention: sidecar.attention,
+            state: sidecar.state,
         });
     }
     out

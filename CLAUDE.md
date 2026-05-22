@@ -117,6 +117,39 @@ ls ~/.config/limux-tabs/
 
 **Codex caveats** — Codex CLI v0.124.0 has a known config-loading bug for the legacy `[[hooks]]` form (issue #19199, fixed by switching to `[[hooks.SessionStart]]` array-of-tables, which is what we use). If you upgrade codex and hooks stop working, re-check the TOML schema against `developers.openai.com/codex/hooks`.
 
+## Local feature: Agent state indicator in the sidebar
+
+On top of the resume sidecar, each `~/.config/limux-tabs/<tab_id>.json` carries two orthogonal signals that drive a sidebar tint:
+
+- `attention: bool` — agent finished a turn in a tab whose workspace isn't currently focused. Blue tint. Cleared the moment the user focuses that workspace (`clear_attention` in `limux_tab_sidecar.rs`).
+- `state: "working" | "idle"` — agent is mid-prompt. Orange tint. Set by `UserPromptSubmit` hook, cleared (to `"idle"`) by `Stop` / `SessionEnd` / `SessionStart`. Not cleared on focus — the tint stays until the agent's Stop fires.
+
+Both signals tint the same three surfaces uniformly, fed from a single `read_attention_entries()` call partitioned into `unread` + `working` `HashSet`s:
+
+- Workspace row in the main sidebar (top horizontal strip only — not the path label / notify label / expanded session list).
+- Recent Sessions row in the bottom sidebar section.
+- Per-workspace expanded session rows (chevron-revealed).
+
+**Working wins when both apply.** CSS source order: `row.limux-ws-working` declared after `row.limux-ws-attention`, equal specificity, so the orange "active right now" beats the blue "missed earlier".
+
+**Why background tint, not `color:`** — the `limux-claude-color` / `limux-codex-color` icons are PNG-style SVGs with hardcoded `fill="#D97757"` paths, not symbolic icons. GTK's `color:` property doesn't recolor them. For years the sidebar's blue attention rule (`color: #3584e4`) was effectively invisible — only the icon `filter:none / opacity:1` change was doing anything. Background-color on the containing widget is the only thing GTK CSS can paint on these buttons.
+
+**Why the top-strip selector** — class lives on the `ListBoxRow` (`row.limux-ws-working`) but CSS targets `.limux-ws-top-row` inside it via descendant selector. Painting the row's own background would also tint behind the path label, the notify label, and the expanded per-workspace sessions revealer — visually too loud.
+
+**Hook wiring** (Claude, all in `~/.claude/settings.json` + scripts under `~/.claude/hooks/`):
+
+- `SessionStart` → `limux-capture.sh` writes sidecar with `state: "idle"`.
+- `UserPromptSubmit` → `limux-prompt.sh` sets `state: "working"`, also writes `last_prompt`.
+- `Stop` → `limux-attention.sh` sets `attention: true`, bumps `attention_at`, sets `state: "idle"`.
+- `SessionEnd` → `limux-end.sh` sets `graceful_exit` (or not, depending on `reason`), sets `state: "idle"`.
+
+Codex only gets the `attention` half today (its `notify` script flips `attention: true` on turn-complete). Adding `state: "working"` for Codex requires a `[[hooks.UserPromptSubmit]]` entry in `~/.codex/config.toml` *plus* a matching `trusted_hash` entry under `[hooks.state]` — Codex hashes every hook script and rejects untrusted ones, so each edit needs re-trusting via the Codex CLI. Not done; current Codex tabs show no working tint.
+
+**Files involved**
+
+- `rust/limux-host-linux/src/limux_tab_sidecar.rs` — `Sidecar.state`, `AttentionEntry { attention, state }`, `read_attention_entries` filter (returns sidecars with `attention=true` OR `state=="working"`).
+- `rust/limux-host-linux/src/window.rs` — `reconcile_attention_highlight` applies `limux-ws-attention` / `limux-ws-working` classes to `ws.sidebar_row`. `build_recent_session_row` applies them to the Recent row button. `refresh_recent_sessions_section` / `refresh_workspace_sessions` build matching `unread` + `working` sets. CSS at `row.limux-ws-…` + `.limux-recent-row.limux-ws-…`.
+
 ## Don't
 
 - Don't re-run `sudo dnf install` for build deps without first confirming a missing package via `pkg-config` — they are all already installed.
