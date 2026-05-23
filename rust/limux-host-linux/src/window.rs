@@ -11,6 +11,11 @@ use libadwaita as adw;
 
 use crate::app_config;
 use crate::control_bridge::{ControlCommand, WorkspaceTarget};
+use crate::css::{
+    ATTENTION_CSS_CLASS, SIDEBAR_WIDTH, WORKING_CSS_CLASS, WORKSPACE_COLOR_PALETTE,
+    WORKSPACE_RENAME_ENTRY_CSS_CLASSES, apply_row_class, apply_window_background_class,
+    build_window_css, sanitize_background_opacity, sanitize_css_color,
+};
 use crate::keybind_editor;
 use crate::layout_state::{
     self, AppSessionState, LayoutNodeState, LoadedSession, PaneState, WorkspaceState,
@@ -709,443 +714,6 @@ pub(crate) fn attach_split_position_persistence(state: &State, paned: &gtk::Pane
 }
 
 // ---------------------------------------------------------------------------
-// CSS
-// ---------------------------------------------------------------------------
-
-const HOST_ENTRY_CSS_CLASS: &str = "limux-host-entry";
-const WORKSPACE_RENAME_ENTRY_CSS_CLASS: &str = "limux-ws-rename-entry";
-const WORKSPACE_RENAME_ENTRY_CSS_CLASSES: [&str; 2] =
-    [HOST_ENTRY_CSS_CLASS, WORKSPACE_RENAME_ENTRY_CSS_CLASS];
-
-const BASE_CSS: &str = r#"
-:root {
-    --limux-host-entry-bg: rgba(255, 255, 255, 0.98);
-    --limux-host-entry-fg: rgba(15, 23, 42, 0.96);
-    --limux-host-entry-border: rgba(15, 23, 42, 0.16);
-    --limux-host-entry-border-focus: rgba(0, 145, 255, 0.72);
-    --limux-host-entry-placeholder: rgba(15, 23, 42, 0.5);
-}
-@media (prefers-color-scheme: dark) {
-    :root {
-        --limux-host-entry-bg: rgba(44, 44, 48, 0.98);
-        --limux-host-entry-fg: rgba(255, 255, 255, 0.96);
-        --limux-host-entry-border: rgba(255, 255, 255, 0.14);
-        --limux-host-entry-border-focus: rgba(0, 145, 255, 0.78);
-        --limux-host-entry-placeholder: rgba(255, 255, 255, 0.48);
-    }
-}
-.limux-host-entry {
-    background-color: var(--limux-host-entry-bg);
-    color: var(--limux-host-entry-fg);
-    border: 1px solid var(--limux-host-entry-border);
-    border-radius: 6px;
-    caret-color: currentColor;
-}
-.limux-host-entry:focus-within {
-    border-color: var(--limux-host-entry-border-focus);
-}
-.limux-host-entry text {
-    background-color: transparent;
-    color: var(--limux-host-entry-fg);
-}
-.limux-host-entry text placeholder {
-    color: var(--limux-host-entry-placeholder);
-}
-.limux-host-entry image {
-    color: var(--limux-host-entry-placeholder);
-}
-.limux-sidebar {
-    background-color: @window_bg_color;
-    color: @window_fg_color;
-    border-right: 1px solid alpha(@window_fg_color, 0.08);
-}
-/* Hide the vertical scrollbar in sidebar scroll-containers but keep scrolling
- * itself working — the bar would otherwise eat horizontal space and clutter
- * a narrow column. Targets both the workspace list and the Recent Sessions
- * section (and the commands list, which shares the same chrome). */
-.limux-sidebar scrollbar.vertical,
-.limux-recent-section scrollbar.vertical {
-    background: transparent;
-    border: none;
-    min-width: 0;
-    opacity: 0;
-}
-.limux-sidebar scrollbar.vertical slider,
-.limux-recent-section scrollbar.vertical slider {
-    background: transparent;
-    min-width: 0;
-}
-.limux-sidebar-row-box {
-    /* padding-right is 0 (was 4) and margin-right is 0 (was 1) so the
-     * per-workspace sessions_box can fill the row's interior all the way to
-     * the row's right edge. The top strip (workspace name + icons), the
-     * folder-path label, and the notify label each have their own
-     * `margin-right` below to keep their visual position unchanged — only
-     * the sessions block claims the reclaimed pixels. */
-    padding: 8px 0px 8px 3px;
-    border-radius: 6px;
-    margin: 2px 0px 2px 1px;
-}
-/* Drop the default ListBoxRow theme padding on the right so workspace rows
- * (and therefore the sessions block within) can reach all the way to the
- * sidebar's vertical separator. */
-.limux-sidebar listbox > row {
-    padding-right: 0;
-}
-.limux-ws-top-row,
-.limux-ws-path,
-.limux-notify-msg,
-.limux-notify-msg-unread {
-    margin-right: 7px;
-}
-.limux-ws-name {
-    color: alpha(@window_fg_color, 0.72);
-    font-size: 15px;
-}
-row:selected .limux-ws-name {
-    color: @window_fg_color;
-}
-.limux-ws-star-btn {
-    color: alpha(@window_fg_color, 0.45);
-    border: none;
-    min-height: 0;
-    min-width: 0;
-    padding: 0 4px;
-    font-size: 22px;
-}
-.limux-ws-star-btn:hover {
-    color: alpha(@window_fg_color, 0.9);
-}
-row:selected .limux-ws-star-btn {
-    color: alpha(@window_fg_color, 0.85);
-}
-.limux-ws-star-btn-active {
-    color: @accent_bg_color;
-}
-.limux-ws-rename-entry {
-    min-height: 0;
-    padding: 0 4px;
-    margin: 0;
-}
-/* Workspace accent color: 4px solid left border on the row. The actual color
- * is injected per-row via an inline CssProvider that overrides
- * border-left-color. Without an accent the row gets no class and renders flush.
- */
-.limux-ws-row-colored {
-    border-left: 4px solid transparent;
-    padding-left: 0px;
-}
-.limux-ws-color-swatch {
-    min-width: 0;
-    min-height: 0;
-    padding: 0;
-    border-radius: 4px;
-    border: 1px solid alpha(@window_fg_color, 0.15);
-}
-/* Power toggle for pinned-command workspaces. Off = neutral grey; on = green
- * fg so the user can see at a glance that commands are running. */
-.limux-ws-power-btn {
-    color: alpha(@window_fg_color, 0.45);
-    border: none;
-    min-height: 0;
-    min-width: 0;
-    padding: 0 4px;
-    font-size: 18px;
-}
-.limux-ws-power-btn:hover {
-    color: alpha(@window_fg_color, 0.9);
-}
-.limux-ws-power-btn:checked {
-    color: #33d17a;
-}
-row:selected .limux-ws-power-btn {
-    color: alpha(@window_fg_color, 0.85);
-}
-row:selected .limux-ws-power-btn:checked {
-    color: #33d17a;
-}
-.limux-notify-dot {
-    color: @accent_bg_color;
-    font-size: 10px;
-    margin-right: 6px;
-}
-.limux-notify-dot-hidden {
-    color: transparent;
-    font-size: 10px;
-    margin-right: 6px;
-}
-.limux-notify-msg {
-    color: alpha(@window_fg_color, 0.35);
-    font-size: 11px;
-}
-.limux-notify-msg-unread {
-    color: alpha(@accent_bg_color, 0.9);
-    font-size: 11px;
-}
-.limux-sidebar-row-unread {
-    background-color: alpha(@accent_bg_color, 0.16);
-    border-left: 3px solid @accent_bg_color;
-    border-radius: 6px;
-    margin-left: 0;
-    margin-right: 0;
-}
-.limux-sidebar-row-unread .limux-ws-name {
-    color: @window_fg_color;
-    font-weight: 700;
-}
-.limux-drop-above .limux-sidebar-row-box {
-    border-radius: 0;
-    box-shadow: 0 -2px 0 0 @accent_bg_color;
-}
-.limux-drop-below .limux-sidebar-row-box {
-    border-radius: 0;
-    box-shadow: 0 2px 0 0 @accent_bg_color;
-}
-/* Workspace merge-on-drop: dropping a workspace row onto the middle of
- * another row absorbs all of its tabs into the target. The visual fills the
- * row with a softer accent tint to distinguish it from the thin reorder
- * indicator above. */
-.limux-drop-merge .limux-sidebar-row-box {
-    background-color: alpha(@accent_bg_color, 0.22);
-    box-shadow: inset 0 0 0 1px alpha(@accent_bg_color, 0.6);
-}
-.limux-tab-drop-target {
-    background-color: alpha(@accent_bg_color, 0.18);
-    border-radius: 8px;
-}
-.limux-sidebar row:drop(active) {
-    box-shadow: none;
-}
-.limux-sidebar-title {
-    color: alpha(@window_fg_color, 0.55);
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 1px;
-}
-.limux-sidebar-btn {
-    background: alpha(@window_fg_color, 0.08);
-    color: alpha(@window_fg_color, 0.7);
-    border: 1px solid transparent;
-    border-radius: 6px;
-    padding: 6px 12px;
-    min-height: 0;
-    transition: all 200ms ease;
-}
-.limux-sidebar-btn:hover {
-    background: alpha(@window_fg_color, 0.14);
-    color: @window_fg_color;
-}
-.limux-sidebar-btn-trash {
-    background: alpha(@error_color, 0.16);
-    color: @error_color;
-    border: 1px solid alpha(@error_color, 0.4);
-}
-.limux-sidebar-btn-trash-hover {
-    background: alpha(@error_color, 0.26);
-    color: @error_color;
-    border: 1px solid alpha(@error_color, 0.7);
-}
-.limux-tab-drag-active {
-    background-color: alpha(@accent_bg_color, 0.12);
-    border-width: 1px;
-    border-style: dashed;
-    border-color: alpha(@accent_bg_color, 0.6);
-    border-radius: 8px;
-}
-.limux-sidebar-btn.limux-tab-drop-target {
-    background-color: alpha(@accent_bg_color, 0.28);
-    border-color: alpha(@accent_bg_color, 0.9);
-}
-.limux-ws-path {
-    color: alpha(@window_fg_color, 0.3);
-    font-size: 12px;
-}
-row:selected .limux-ws-path {
-    color: alpha(@window_fg_color, 0.5);
-}
-.limux-content {
-    background-color: @window_bg_color;
-}
-/* Sticky-bottom "Recent Sessions" section: a 3-row list of agent sessions
- * (claude/codex) ordered by recency. Title mimics the WORKSPACES header.
- * No border-top here — the gtk::Paned handle above the section already draws
- * the separator line; adding our own makes it look "double". */
-.limux-recent-section {
-    padding-top: 2px;
-}
-.limux-recent-title {
-    color: alpha(@window_fg_color, 0.55);
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 1px;
-    margin: 4px 12px 4px 12px;
-}
-.limux-recent-row {
-    background: transparent;
-    border: none;
-    border-radius: 6px;
-    margin: 1px 2px 1px 4px;
-    padding: 4px 4px 4px 6px;
-    min-height: 0;
-}
-.limux-recent-row:hover {
-    background-color: alpha(@window_fg_color, 0.10);
-}
-/* Session-row accent bars: 4px-wide vertical stripe widgets prepended into
- * the row, with per-stripe inline CssProvider injecting the workspace and
- * (when set) tab colors. Two-stripe rows space the bars apart so the colors
- * read as distinct, not as a single thick swatch. Corners stay square (the
- * stripes are inside the button's padding box, so the button's border-radius
- * doesn't clip them).
- *
- * This replaces the earlier Pango `<span background>` tints on the workspace
- * and tab title segments — those stacked too loudly against the
- * `.limux-ws-attention` / `.limux-ws-working` row backgrounds and read as a
- * "traffic light". */
-.limux-recent-row-stripe {
-    min-width: 2px;
-    border-radius: 0;
-}
-/* Time-bucket delimiter rendered between Recent Sessions rows. Same dim,
- * letter-spaced look as the section title so it reads as a subgroup label
- * rather than competing with the row content. */
-.limux-recent-delimiter {
-    color: alpha(@window_fg_color, 0.45);
-    font-size: 10px;
-    font-weight: 600;
-    letter-spacing: 1px;
-    margin: 6px 12px 2px 12px;
-}
-/* Owning-workspace tag pinned to the right of each Recent Sessions row, with
- * a relative "X ago" sublabel underneath. Dim by default so it doesn't
- * compete with the tab title, brightens a touch on hover like the description
- * does. The age sublabel is one notch dimmer and a hair smaller. */
-.limux-recent-row-ws {
-    color: alpha(@window_fg_color, 0.4);
-    font-size: 11px;
-    margin-left: 6px;
-}
-.limux-recent-row-age {
-    color: alpha(@window_fg_color, 0.3);
-    font-size: 10px;
-    margin-left: 6px;
-}
-/* Per-workspace expander rows have no ws tag on the right, so the age label
- * is the rightmost element. A small padding-right pulls it back a couple of
- * pixels from the section's hard edge — easier on the eye than letting it
- * butt against the workspace row's right boundary. */
-.limux-recent-row.limux-recent-row-in-expander {
-    padding-right: 3px;
-}
-.limux-recent-row:hover .limux-recent-row-ws {
-    color: alpha(@window_fg_color, 0.7);
-}
-.limux-recent-row:hover .limux-recent-row-age {
-    color: alpha(@window_fg_color, 0.5);
-}
-.limux-recent-row-title {
-    color: alpha(@window_fg_color, 0.85);
-    font-size: 12px;
-    font-weight: 600;
-}
-.limux-recent-row-desc {
-    color: alpha(@window_fg_color, 0.5);
-    font-size: 11px;
-}
-/* Recent-row tool icon: dim by default. Brightens to full color when the
- * containing row has attention or working state — see the descendant
- * brightness rules below. */
-.limux-recent-row-icon {
-    color: alpha(@window_fg_color, 0.6);
-}
-/* Sidebar workspace top-row strip + Recent Sessions row: soft background
- * tint when any tab in this workspace / this session has unread
- * turn-complete (blue) or an in-flight prompt (orange). Working wins
- * via source order when both apply — "active right now" beats "missed
- * earlier". A class on `color:` doesn't recolor the brand icons
- * (they're PNG-style SVGs with hardcoded fills), so we paint a
- * background tint instead and boost icon brightness as a secondary
- * signal.
- *
- * Sidebar: the class lives on the `ListBoxRow`, but we tint only the
- * top horizontal strip (name + icons) — not the whole row, which would
- * also paint behind the path label, notify label, and expanded
- * per-workspace session list. Recent Sessions rows are single-line
- * buttons so the class tints them directly. */
-row.limux-ws-attention .limux-ws-top-row,
-.limux-recent-row.limux-ws-attention {
-    background-color: rgba(53, 132, 228, 0.16);
-    border-radius: 6px;
-}
-row.limux-ws-working .limux-ws-top-row,
-.limux-recent-row.limux-ws-working {
-    background-color: rgba(229, 165, 10, 0.18);
-    border-radius: 6px;
-}
-/* When a workspace / recent row is in either state, undim its agent
- * icons (the default `saturate(0.55) opacity 0.8` style would otherwise
- * make the brand color look muddy against a tinted background). */
-row.limux-ws-attention .limux-ws-claude-btn image,
-row.limux-ws-attention .limux-ws-codex-btn image,
-row.limux-ws-working .limux-ws-claude-btn image,
-row.limux-ws-working .limux-ws-codex-btn image,
-.limux-recent-row.limux-ws-attention .limux-recent-row-icon,
-.limux-recent-row.limux-ws-working .limux-recent-row-icon {
-    filter: none;
-    opacity: 1;
-}
-/* Tone down the colored brand icons on the workspace rows so they don't
- * out-shout the workspace name. Full color returns on hover, when the row
- * is selected, or when the attention class is set. The recent-sessions
- * rows keep the icons at full color/opacity — they read as tool-tags next
- * to the title rather than as actionable buttons. */
-.limux-ws-claude-btn,
-.limux-ws-codex-btn,
-.limux-ws-idea-btn {
-    min-width: 0;
-    min-height: 0;
-    padding: 0 4px;
-}
-.limux-ws-idea-btn {
-    margin-left: 6px;
-}
-.limux-ws-claude-btn image,
-.limux-ws-codex-btn image,
-.limux-ws-idea-btn image {
-    filter: saturate(0.55);
-    opacity: 0.8;
-}
-.limux-ws-claude-btn:hover image,
-.limux-ws-codex-btn:hover image,
-.limux-ws-idea-btn:hover image,
-row:selected .limux-ws-claude-btn image,
-row:selected .limux-ws-codex-btn image,
-row:selected .limux-ws-idea-btn image,
-.limux-ws-claude-btn.limux-ws-attention image,
-.limux-ws-codex-btn.limux-ws-attention image {
-    filter: none;
-    opacity: 1;
-}
-/* Per-workspace expander chevron + nested session list */
-.limux-ws-expander {
-    min-width: 16px;
-    min-height: 16px;
-    padding: 0 2px;
-    margin-right: 2px;
-    color: alpha(@window_fg_color, 0.5);
-}
-.limux-ws-expander:hover {
-    color: @window_fg_color;
-}
-.limux-ws-sessions {
-    margin-left: 2px;
-    margin-top: 2px;
-}
-"#;
-
-const CONTENT_BACKGROUND_RGB: (u8, u8, u8) = (23, 23, 23);
-
-// ---------------------------------------------------------------------------
 // Window construction
 // ---------------------------------------------------------------------------
 
@@ -1732,12 +1300,6 @@ pub fn build_window(app: &adw::Application) {
     window.maximize();
     window.present();
 }
-
-/// Class added to a workspace's claude/codex sidebar button when its tab has a
-/// pending agent turn-complete event. Cleared when the user switches to that
-/// workspace.
-const ATTENTION_CSS_CLASS: &str = "limux-ws-attention";
-const WORKING_CSS_CLASS: &str = "limux-ws-working";
 
 /// Wire the sidebar attention highlight + recent sessions list to native
 /// event sources:
@@ -2678,43 +2240,6 @@ fn reconcile_attention_highlight(
 
     for tab_id in to_clear {
         crate::limux_tab_sidecar::clear_attention(&tab_id);
-    }
-}
-
-fn apply_row_class<W: gtk::prelude::WidgetExt>(widget: &W, class: &str, on: bool) {
-    let has = widget.has_css_class(class);
-    if on && !has {
-        widget.add_css_class(class);
-    } else if !on && has {
-        widget.remove_css_class(class);
-    }
-}
-
-fn build_window_css(background_opacity: f64) -> String {
-    let background_opacity = sanitize_background_opacity(background_opacity);
-    let (r, g, b) = CONTENT_BACKGROUND_RGB;
-    format!(
-        "{BASE_CSS}\n.limux-content {{\n    background-color: rgba({r}, {g}, {b}, {background_opacity:.3});\n}}\n"
-    )
-}
-
-fn sanitize_background_opacity(background_opacity: f64) -> f64 {
-    if background_opacity.is_finite() {
-        background_opacity.clamp(0.0, 1.0)
-    } else {
-        1.0
-    }
-}
-
-fn use_opaque_window_background(background_opacity: f64) -> bool {
-    sanitize_background_opacity(background_opacity) >= 1.0
-}
-
-fn apply_window_background_class(window: &adw::ApplicationWindow, background_opacity: f64) {
-    if use_opaque_window_background(background_opacity) {
-        window.add_css_class("background");
-    } else {
-        window.remove_css_class("background");
     }
 }
 
@@ -4058,28 +3583,6 @@ fn set_workspace_favorite_visual(workspace: &Workspace) {
     }
 }
 
-/// 16-color preset palette mirroring cmux's workspace accent colors. Names
-/// match the human-friendly labels shown in the right-click menu. Also reused
-/// for tab accent colors (pane::show_tab_color_picker).
-pub(crate) const WORKSPACE_COLOR_PALETTE: &[(&str, &str)] = &[
-    ("Red", "#e01b24"),
-    ("Crimson", "#dc143c"),
-    ("Orange", "#ff7800"),
-    ("Amber", "#ffbf00"),
-    ("Yellow", "#f6d32d"),
-    ("Lime", "#a3be8c"),
-    ("Green", "#33d17a"),
-    ("Teal", "#2aa198"),
-    ("Cyan", "#00bcd4"),
-    ("Sky", "#87ceeb"),
-    ("Blue", "#3584e4"),
-    ("Indigo", "#4b0082"),
-    ("Purple", "#9141ac"),
-    ("Violet", "#7c3aed"),
-    ("Pink", "#e91e8c"),
-    ("Rose", "#f43f5e"),
-];
-
 /// Apply (or clear) the workspace's custom-color CSS to its sidebar row.
 /// A 4px solid left border is shown using the per-row inline `CssProvider`.
 #[allow(deprecated)] // gtk::Widget::style_context is the only stable per-widget provider hook in GTK4
@@ -4122,17 +3625,6 @@ fn apply_workspace_color_to_row(row: &gtk::ListBoxRow, color: Option<&str>) {
     } else {
         row.remove_css_class("limux-ws-row-colored");
     }
-}
-
-/// Allow only `#RRGGBB` / `#RGB` strings through to the CSS layer. Anything
-/// else collapses to transparent — defensive in case a malformed value sneaks
-/// in through session.json.
-pub(crate) fn sanitize_css_color(raw: &str) -> String {
-    let s = raw.trim();
-    let ok = (s.len() == 4 || s.len() == 7)
-        && s.starts_with('#')
-        && s[1..].chars().all(|c| c.is_ascii_hexdigit());
-    if ok { s.to_string() } else { "transparent".to_string() }
 }
 
 /// Set or clear the custom color for a workspace, refresh the visual, and
@@ -5780,9 +5272,6 @@ fn first_leaf_pane(widget: &gtk::Widget) -> gtk::Widget {
     widget.clone()
 }
 
-/// Default sidebar width in pixels.
-const SIDEBAR_WIDTH: i32 = 220;
-
 fn sync_top_bar_visibility(state: &State) {
     let (top_bar, preferred_visible, fullscreened) = {
         let s = state.borrow();
@@ -6612,11 +6101,14 @@ mod tests {
         queue_session_save_request, resolved_system_prefers_dark, sanitize_background_opacity,
         shortcut_allowed_while_browser_find_active, shortcut_blocked_by_editable,
         shortcut_command_from_key_event, shortcut_dispatch_propagation, tab_drag_workspace_seed,
-        use_opaque_window_background, workspace_drop_layout_path, workspace_notification_message,
-        Direction, DropZone, EditableCaptureContext, NeighborScore, PaneBounds,
-        PortalColorSchemePreference, SessionSaveAccess, SessionSaveRequest, WorkspaceSeedSource,
-        BASE_CSS, HOST_ENTRY_CSS_CLASS, WORKSPACE_RENAME_ENTRY_CSS_CLASS,
+        workspace_drop_layout_path, workspace_notification_message, Direction, DropZone,
+        EditableCaptureContext, NeighborScore, PaneBounds, PortalColorSchemePreference,
+        SessionSaveAccess, SessionSaveRequest, WorkspaceSeedSource,
         WORKSPACE_RENAME_ENTRY_CSS_CLASSES,
+    };
+    use crate::css::{
+        use_opaque_window_background, BASE_CSS, HOST_ENTRY_CSS_CLASS,
+        WORKSPACE_RENAME_ENTRY_CSS_CLASS,
     };
     use crate::layout_state::{LayoutNodeState, PaneState, SplitOrientation, SplitState};
     use crate::shortcut_config::{

@@ -1940,7 +1940,7 @@ fn apply_tab_color_visual(entry: &mut TabEntry) {
     let provider = entry.color_provider.as_ref().expect("just created");
 
     if let Some(color) = entry.custom_color.as_deref() {
-        let safe = crate::window::sanitize_css_color(color);
+        let safe = crate::css::sanitize_css_color(color);
         // Inactive: low alpha so the color reads as an accent without drowning
         // out the label. Active and hover bump alpha so the user sees the
         // current/hovered tab clearly. The :hover rule sits last so it wins
@@ -2011,7 +2011,7 @@ fn show_tab_color_picker(
     grid.set_row_spacing(4);
     grid.set_column_spacing(4);
     grid.set_margin_bottom(4);
-    for (i, (name, hex)) in crate::window::WORKSPACE_COLOR_PALETTE.iter().enumerate() {
+    for (i, (name, hex)) in crate::css::WORKSPACE_COLOR_PALETTE.iter().enumerate() {
         let swatch = gtk::Button::new();
         swatch.set_size_request(20, 20);
         swatch.set_tooltip_text(Some(name));
