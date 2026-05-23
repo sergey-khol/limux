@@ -1655,6 +1655,21 @@ pub fn workspace_tab_ids(root: &gtk::Widget) -> Vec<String> {
     ids
 }
 
+/// Collect the currently-active tab id for every pane under `root`. Used by
+/// the sidebar attention-highlight logic: when the user is looking at the
+/// tab the agent ran in, we don't want to flash an "unread" indicator since
+/// they already saw the output.
+pub fn workspace_active_tab_ids(root: &gtk::Widget) -> Vec<String> {
+    let mut ids = Vec::new();
+    walk_panes(root, &mut |internals| {
+        if let Some(active) = internals.tab_state.borrow().active_tab.clone() {
+            ids.push(active);
+        }
+        true
+    });
+    ids
+}
+
 /// Same as `workspace_tab_ids` but tagged with the owning pane's id, so a
 /// caller (e.g. workspace-merge drag) can reach each source pane by id even
 /// after intermediate widget moves.

@@ -759,10 +759,44 @@ const BASE_CSS: &str = r#"
     color: @window_fg_color;
     border-right: 1px solid alpha(@window_fg_color, 0.08);
 }
+/* Hide the vertical scrollbar in sidebar scroll-containers but keep scrolling
+ * itself working — the bar would otherwise eat horizontal space and clutter
+ * a narrow column. Targets both the workspace list and the Recent Sessions
+ * section (and the commands list, which shares the same chrome). */
+.limux-sidebar scrollbar.vertical,
+.limux-recent-section scrollbar.vertical {
+    background: transparent;
+    border: none;
+    min-width: 0;
+    opacity: 0;
+}
+.limux-sidebar scrollbar.vertical slider,
+.limux-recent-section scrollbar.vertical slider {
+    background: transparent;
+    min-width: 0;
+}
 .limux-sidebar-row-box {
-    padding: 8px 6px 8px 3px;
+    /* padding-right is 0 (was 4) and margin-right is 0 (was 1) so the
+     * per-workspace sessions_box can fill the row's interior all the way to
+     * the row's right edge. The top strip (workspace name + icons), the
+     * folder-path label, and the notify label each have their own
+     * `margin-right` below to keep their visual position unchanged — only
+     * the sessions block claims the reclaimed pixels. */
+    padding: 8px 0px 8px 3px;
     border-radius: 6px;
-    margin: 2px 3px 2px 1px;
+    margin: 2px 0px 2px 1px;
+}
+/* Drop the default ListBoxRow theme padding on the right so workspace rows
+ * (and therefore the sessions block within) can reach all the way to the
+ * sidebar's vertical separator. */
+.limux-sidebar listbox > row {
+    padding-right: 0;
+}
+.limux-ws-top-row,
+.limux-ws-path,
+.limux-notify-msg,
+.limux-notify-msg-unread {
+    margin-right: 7px;
 }
 .limux-ws-name {
     color: alpha(@window_fg_color, 0.72);
@@ -950,12 +984,64 @@ row:selected .limux-ws-path {
     background: transparent;
     border: none;
     border-radius: 6px;
-    margin: 1px 4px;
-    padding: 4px 6px;
+    margin: 1px 2px 1px 4px;
+    padding: 4px 4px 4px 6px;
     min-height: 0;
 }
 .limux-recent-row:hover {
     background-color: alpha(@window_fg_color, 0.10);
+}
+/* Session-row accent bars: 4px-wide vertical stripe widgets prepended into
+ * the row, with per-stripe inline CssProvider injecting the workspace and
+ * (when set) tab colors. Two-stripe rows space the bars apart so the colors
+ * read as distinct, not as a single thick swatch. Corners stay square (the
+ * stripes are inside the button's padding box, so the button's border-radius
+ * doesn't clip them).
+ *
+ * This replaces the earlier Pango `<span background>` tints on the workspace
+ * and tab title segments — those stacked too loudly against the
+ * `.limux-ws-attention` / `.limux-ws-working` row backgrounds and read as a
+ * "traffic light". */
+.limux-recent-row-stripe {
+    min-width: 2px;
+    border-radius: 0;
+}
+/* Time-bucket delimiter rendered between Recent Sessions rows. Same dim,
+ * letter-spaced look as the section title so it reads as a subgroup label
+ * rather than competing with the row content. */
+.limux-recent-delimiter {
+    color: alpha(@window_fg_color, 0.45);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 1px;
+    margin: 6px 12px 2px 12px;
+}
+/* Owning-workspace tag pinned to the right of each Recent Sessions row, with
+ * a relative "X ago" sublabel underneath. Dim by default so it doesn't
+ * compete with the tab title, brightens a touch on hover like the description
+ * does. The age sublabel is one notch dimmer and a hair smaller. */
+.limux-recent-row-ws {
+    color: alpha(@window_fg_color, 0.4);
+    font-size: 11px;
+    margin-left: 6px;
+}
+.limux-recent-row-age {
+    color: alpha(@window_fg_color, 0.3);
+    font-size: 10px;
+    margin-left: 6px;
+}
+/* Per-workspace expander rows have no ws tag on the right, so the age label
+ * is the rightmost element. A small padding-right pulls it back a couple of
+ * pixels from the section's hard edge — easier on the eye than letting it
+ * butt against the workspace row's right boundary. */
+.limux-recent-row.limux-recent-row-in-expander {
+    padding-right: 3px;
+}
+.limux-recent-row:hover .limux-recent-row-ws {
+    color: alpha(@window_fg_color, 0.7);
+}
+.limux-recent-row:hover .limux-recent-row-age {
+    color: alpha(@window_fg_color, 0.5);
 }
 .limux-recent-row-title {
     color: alpha(@window_fg_color, 0.85);
@@ -1052,7 +1138,7 @@ row:selected .limux-ws-idea-btn image,
     color: @window_fg_color;
 }
 .limux-ws-sessions {
-    margin-left: 18px;
+    margin-left: 2px;
     margin-top: 2px;
 }
 "#;
@@ -1862,10 +1948,10 @@ fn refresh_recent_sessions_section(state: &State) {
         (unread, working)
     };
 
-    // Snapshot per-workspace info for the "Workspace / Tab" title rewrite
-    // below. We hold the borrow only long enough to clone names + root widget
-    // handles + folder paths — actual widget mutations happen after the
-    // borrow is dropped (build_recent_session_row borrows state itself).
+    // Snapshot per-workspace info needed below (live-tab lookup, folder-path
+    // matching, accent color). We hold the borrow only long enough to clone
+    // these — actual widget mutations happen after the borrow is dropped
+    // (build_recent_session_row borrows state itself).
     struct WsInfo {
         name: String,
         root: gtk::Widget,
@@ -1910,14 +1996,19 @@ fn refresh_recent_sessions_section(state: &State) {
         }
     }
 
-    // Rewrite each session's title to "Workspace / Tab" and, in parallel,
-    // build a Pango-markup version that paints the workspace half in the
-    // workspace's custom_color and (rarely) the tab half in the tab's own
-    // custom_color. Owner workspace is picked by, in order: (1) live tab
-    // membership, (2) folder_path matching session.cwd. Tab name is the live
-    // ghostty tab title when available, otherwise the existing session.title
-    // (cwd basename or session_id[..8]).
-    let mut titles_markup: Vec<Option<String>> = Vec::with_capacity(sessions.len());
+    // Rewrite each session's title to the live tab name and, in parallel,
+    // collect the workspace + tab colors so the row can render them as left-
+    // edge accent bars (no longer painted onto the title text — that stacked
+    // visually with the row's attention/working background tint and produced
+    // a "traffic-light" look). Workspace ownership still resolves the same
+    // way (live tab membership → folder_path matching session.cwd) because
+    // the outer accent stripe takes its color from the owning workspace; the
+    // workspace name itself is no longer shown in the title — the outer
+    // stripe color carries that signal. Tab name is the live ghostty tab
+    // title when available, otherwise the existing session.title (cwd
+    // basename or session_id[..8]).
+    let mut row_meta: Vec<(Option<String>, Option<String>, Option<String>)> =
+        Vec::with_capacity(sessions.len());
     for session in &mut sessions {
         let owner_idx = tab_owner.get(&session.tab_id).copied().or_else(|| {
             let session_cwd = canonicalize_or_self(&session.cwd);
@@ -1935,40 +2026,31 @@ fn refresh_recent_sessions_section(state: &State) {
         let tab_name = live_tab_name.unwrap_or_else(|| session.title.clone());
         let tab_color = owner_idx
             .and_then(|i| pane::tab_color(&workspaces[i].root, &session.tab_id));
-
-        // Plain title (used for tooltip).
-        session.title = match owner_idx {
-            Some(i) => format!("{} / {}", workspaces[i].name, tab_name),
-            None => tab_name.clone(),
-        };
-
-        // Markup title (used for the label render). Skip if neither half has
-        // a color — passing None falls back to the plain text path.
         let ws_color = owner_idx.and_then(|i| workspaces[i].custom_color.clone());
-        let markup = if ws_color.is_some() || tab_color.is_some() {
-            let escaped_tab = glib::markup_escape_text(&tab_name);
-            let tab_span = match tab_color.as_deref() {
-                Some(c) => format!("<span background=\"{}\" bgalpha=\"26%\">{}</span>", c, escaped_tab),
-                None => escaped_tab.to_string(),
-            };
-            match owner_idx {
-                Some(i) => {
-                    let escaped_ws = glib::markup_escape_text(&workspaces[i].name);
-                    let ws_span = match ws_color.as_deref() {
-                        Some(c) => format!("<span background=\"{}\" bgalpha=\"26%\">{}</span>", c, escaped_ws),
-                        None => escaped_ws.to_string(),
-                    };
-                    Some(format!("{} / {}", ws_span, tab_span))
-                }
-                None => Some(tab_span),
-            }
-        } else {
-            None
-        };
-        titles_markup.push(markup);
+        let ws_name = owner_idx.map(|i| workspaces[i].name.clone());
+
+        session.title = tab_name.clone();
+
+        row_meta.push((ws_color, tab_color, ws_name));
     }
 
-    for (session, markup) in sessions.into_iter().zip(titles_markup.into_iter()) {
+    // Time-bucket delimiters between rows. Sessions arrive sorted desc by
+    // last_activity, so the buckets appear in fixed order: Today → This week
+    // → Older. We compute the bucket per row off `now - last_activity` (so
+    // edge cases right around midnight blend into the next bucket rather
+    // than vanishing); a header is inserted the first time each bucket
+    // appears in the list.
+    let now = std::time::SystemTime::now();
+    let mut current_bucket: Option<&'static str> = None;
+    for (session, (ws_color, tab_color, ws_name)) in
+        sessions.into_iter().zip(row_meta.into_iter())
+    {
+        let bucket = session_age_bucket(now, session.last_activity);
+        if current_bucket != Some(bucket) {
+            rows.append(&build_recent_delimiter(bucket));
+            current_bucket = Some(bucket);
+        }
+        let age = format_session_age(now, session.last_activity);
         let is_unread = unread.contains(&session.tab_id);
         let is_working = working.contains(&session.tab_id);
         rows.append(&build_recent_session_row(
@@ -1976,10 +2058,66 @@ fn refresh_recent_sessions_section(state: &State) {
             &session,
             is_unread,
             is_working,
-            markup.as_deref(),
+            ws_color.as_deref(),
+            tab_color.as_deref(),
+            true,
+            ws_name.as_deref(),
+            Some(&age),
         ));
     }
     section.set_visible(true);
+}
+
+/// Classify a session by how long ago it last had activity. Buckets are
+/// elapsed-time based (not calendar-aware) for simplicity; the boundaries are
+/// the natural reading of the labels users see.
+fn session_age_bucket(
+    now: std::time::SystemTime,
+    last_activity: std::time::SystemTime,
+) -> &'static str {
+    let secs = now
+        .duration_since(last_activity)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    const DAY: u64 = 24 * 60 * 60;
+    if secs < DAY {
+        "Today"
+    } else if secs < 3 * DAY {
+        "3 days"
+    } else {
+        "Older"
+    }
+}
+
+/// Human-friendly "X ago" relative age for the Recent Sessions row's
+/// right-edge meta column. Coarse-grained (single largest unit) so it stays
+/// short enough not to crowd the workspace label sitting above it.
+fn format_session_age(
+    now: std::time::SystemTime,
+    last_activity: std::time::SystemTime,
+) -> String {
+    let secs = now
+        .duration_since(last_activity)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if secs < 60 {
+        "just now".to_string()
+    } else if secs < 60 * 60 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 24 * 60 * 60 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / (24 * 60 * 60))
+    }
+}
+
+fn build_recent_delimiter(label: &str) -> gtk::Label {
+    let lbl = gtk::Label::builder()
+        .label(label)
+        .xalign(0.0)
+        .build();
+    lbl.add_css_class("limux-recent-delimiter");
+    lbl
 }
 
 /// Populate each workspace's per-row session expansion with rows for every
@@ -2166,27 +2304,36 @@ fn refresh_workspace_sessions(state: &State) {
             snap.revealer.set_reveal_child(false);
             continue;
         }
+        let now = std::time::SystemTime::now();
         for row in rows {
             let is_unread = unread.contains(&row.tab_id);
-            // In rare cases the user has assigned a custom color to a tab;
-            // paint the title in that color so it stands out. No workspace
-            // prefix here — these rows are already nested under the
-            // workspace's expander.
-            let markup = pane::tab_color(&snap.root, &row.tab_id).map(|c| {
-                format!(
-                    "<span background=\"{}\" bgalpha=\"26%\">{}</span>",
-                    c,
-                    glib::markup_escape_text(&row.title)
-                )
-            });
+            // ws_color is implicit (these rows live under the workspace's
+            // expander); only the per-tab accent — when set — surfaces on the
+            // row's single left-edge bar. The inner-stripe slot is not
+            // reserved here, so all rows in this section share the narrower
+            // gutter and align with each other. ws_name stays None for the
+            // same reason — but we still surface the relative age on the
+            // right so the user can scan recency without expanding more rows.
+            let tab_color = pane::tab_color(&snap.root, &row.tab_id);
             let is_working = working.contains(&row.tab_id);
-            snap.container.append(&build_recent_session_row(
+            let age = format_session_age(now, row.last_activity);
+            let btn = build_recent_session_row(
                 state,
                 &row,
                 is_unread,
                 is_working,
-                markup.as_deref(),
-            ));
+                tab_color.as_deref(),
+                None,
+                false,
+                None,
+                Some(&age),
+            );
+            // Mark the workspace-expander rows so their right edge can be
+            // styled separately — they have no workspace tag on the right,
+            // so we can give the age label more room by trimming the row's
+            // right padding to nudge it closer to the section's edge.
+            btn.add_css_class("limux-recent-row-in-expander");
+            snap.container.append(&btn);
         }
         if snap.restore_expanded && !snap.expander.is_active() {
             snap.expander.set_active(true);
@@ -2199,12 +2346,32 @@ fn build_recent_session_row(
     session: &crate::limux_tab_sidecar::RecentSession,
     unread: bool,
     working: bool,
-    title_markup: Option<&str>,
+    outer_color: Option<&str>,
+    inner_color: Option<&str>,
+    reserve_inner_slot: bool,
+    workspace_name: Option<&str>,
+    age_text: Option<&str>,
 ) -> gtk::Button {
     let row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(8)
         .build();
+
+    // Stripes always render so every row in a section gets the same left
+    // gutter — icons and titles line up vertically whether or not the row
+    // carries an accent. `None` color → no inline CSS, transparent fill;
+    // visible only as reserved width. Recent Sessions reserves both slots
+    // (ws outer + tab inner); the per-workspace expander reserves only the
+    // outer slot (ws is implicit by nesting, so tab goes there).
+    let stripes = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(5)
+        .build();
+    stripes.append(&build_recent_row_stripe(outer_color));
+    if reserve_inner_slot {
+        stripes.append(&build_recent_row_stripe(inner_color));
+    }
+    row.append(&stripes);
 
     let icon_name = match session.tool.as_str() {
         "codex" => "limux-codex-color",
@@ -2226,12 +2393,7 @@ fn build_recent_session_row(
         .ellipsize(gtk::pango::EllipsizeMode::End)
         .single_line_mode(true)
         .build();
-    if let Some(markup) = title_markup {
-        title_label.set_use_markup(true);
-        title_label.set_markup(markup);
-    } else {
-        title_label.set_text(&session.title);
-    }
+    title_label.set_text(&session.title);
     title_label.add_css_class("limux-recent-row-title");
     labels.append(&title_label);
 
@@ -2250,6 +2412,38 @@ fn build_recent_session_row(
     labels.append(&desc_label);
 
     row.append(&labels);
+
+    // Right-edge meta column: owning workspace on top, "X ago" relative age
+    // below (Recent Sessions panel only — per-workspace expander passes
+    // None for both since the context is implicit). Small + dim so it
+    // reads as a secondary signal next to the prominent tab title.
+    if workspace_name.is_some() || age_text.is_some() {
+        let meta = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(0)
+            .build();
+        meta.set_valign(gtk::Align::Center);
+        if let Some(ws) = workspace_name {
+            let ws_label = gtk::Label::builder()
+                .label(ws)
+                .xalign(1.0)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .single_line_mode(true)
+                .build();
+            ws_label.add_css_class("limux-recent-row-ws");
+            meta.append(&ws_label);
+        }
+        if let Some(age) = age_text {
+            let age_label = gtk::Label::builder()
+                .label(age)
+                .xalign(1.0)
+                .single_line_mode(true)
+                .build();
+            age_label.add_css_class("limux-recent-row-age");
+            meta.append(&age_label);
+        }
+        row.append(&meta);
+    }
 
     let button = gtk::Button::builder()
         .child(&row)
@@ -2290,6 +2484,11 @@ fn build_recent_session_row(
 /// In branches 2 and 3 the resume command is `claude --resume <id>` or
 /// `codex resume <id>`, depending on the sidecar's `tool` field.
 fn navigate_to_tab(state: &State, tab_id: &str) {
+    // Treat the click as the user acknowledging the unread/attention signal
+    // for this specific tab — reconcile no longer auto-clears, so this is
+    // what drops the blue tint from same-workspace turn-complete events.
+    crate::limux_tab_sidecar::clear_attention(tab_id);
+
     // Branch 1: live tab. If more than one workspace's pane tree claims this
     // tab_id (stale layout state), pick the one whose folder_path / cwd best
     // matches the session's recorded cwd — same disambiguation
@@ -2438,40 +2637,42 @@ fn reconcile_attention_highlight(
     let s = state.borrow();
     let active_idx = s.active_idx;
 
-    // Tab IDs whose attention should be cleared this tick (their workspace is
-    // active + focused). Collected here, applied after we drop the state borrow
-    // so we don't hold it across IO. Working state is NOT cleared on focus —
-    // the indicator stays until the agent's Stop hook flips it to idle.
+    // Tabs the user is currently *looking at* — the active tab in each pane
+    // of the currently-active workspace, when the window has focus. A Stop
+    // event for one of these is auto-acknowledged: the user already saw the
+    // output, no point showing an unread tint. Pending attention on tabs the
+    // user isn't viewing (background tabs in the same workspace, other
+    // workspaces, or any tab while the window is unfocused) survives until
+    // explicit acknowledgement via `switch_workspace` or `navigate_to_tab`.
     let mut to_clear: Vec<String> = Vec::new();
+    let viewed: std::collections::HashSet<String> = if window_focused
+        && active_idx < s.workspaces.len()
+    {
+        pane::workspace_active_tab_ids(&s.workspaces[active_idx].root)
+            .into_iter()
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
 
-    for (idx, ws) in s.workspaces.iter().enumerate() {
+    for ws in s.workspaces.iter() {
         let tab_ids = pane::workspace_tab_ids(&ws.root);
         let mut row_attn = false;
         let mut row_working = false;
         for tab_id in &tab_ids {
-            if let Some((attention, working)) = by_tab.get(tab_id) {
-                row_attn |= *attention;
-                row_working |= *working;
+            let Some((attention, working)) = by_tab.get(tab_id) else {
+                continue;
+            };
+            if *attention && viewed.contains(tab_id) {
+                // User is on this tab right now — drop the flag silently.
+                to_clear.push(tab_id.clone());
+                continue;
             }
+            row_attn |= *attention;
+            row_working |= *working;
         }
-
-        let is_active_focused = idx == active_idx && window_focused;
-        if is_active_focused {
-            // Silently clear pending attention for this workspace's tabs so
-            // the next visit doesn't flash blue. Working keeps painting —
-            // user might be on a different tab of the same workspace and
-            // still wants the badge.
-            for tab_id in &tab_ids {
-                if by_tab.get(tab_id).is_some_and(|(a, _)| *a) {
-                    to_clear.push(tab_id.clone());
-                }
-            }
-            apply_row_class(&ws.sidebar_row, ATTENTION_CSS_CLASS, false);
-            apply_row_class(&ws.sidebar_row, WORKING_CSS_CLASS, row_working);
-        } else {
-            apply_row_class(&ws.sidebar_row, ATTENTION_CSS_CLASS, row_attn);
-            apply_row_class(&ws.sidebar_row, WORKING_CSS_CLASS, row_working);
-        }
+        apply_row_class(&ws.sidebar_row, ATTENTION_CSS_CLASS, row_attn);
+        apply_row_class(&ws.sidebar_row, WORKING_CSS_CLASS, row_working);
     }
     drop(s);
 
@@ -3884,6 +4085,29 @@ pub(crate) const WORKSPACE_COLOR_PALETTE: &[(&str, &str)] = &[
 #[allow(deprecated)] // gtk::Widget::style_context is the only stable per-widget provider hook in GTK4
 fn apply_workspace_color_visual(workspace: &Workspace) {
     apply_workspace_color_to_row(&workspace.sidebar_row, workspace.custom_color.as_deref());
+}
+
+/// Build a 2px-wide vertical stripe widget tinted to `color`, or an invisible
+/// placeholder (same width, no fill) when `color` is `None`. Vexpand so it
+/// fills the row's content height; the row's padding keeps it clear of the
+/// button's rounded corners, so the stripe renders as a clean rectangle.
+#[allow(deprecated)] // gtk::Widget::style_context is the only stable per-widget provider hook in GTK4
+fn build_recent_row_stripe(color: Option<&str>) -> gtk::Box {
+    let stripe = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .width_request(2)
+        .vexpand(true)
+        .build();
+    stripe.add_css_class("limux-recent-row-stripe");
+    if let Some(c) = color {
+        let css = gtk::CssProvider::new();
+        let safe = sanitize_css_color(c);
+        css.load_from_data(&format!("box {{ background-color: {safe}; }}"));
+        stripe
+            .style_context()
+            .add_provider(&css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+    stripe
 }
 
 #[allow(deprecated)] // gtk::Widget::style_context is the only stable per-widget provider hook in GTK4
@@ -5440,7 +5664,7 @@ fn close_workspace_by_id_internal(
 }
 
 fn switch_workspace(state: &State, idx: usize) {
-    let (stack, stack_name, unread_handles, focus_root) = {
+    let (stack, stack_name, unread_handles, focus_root, attn_tabs_to_clear) = {
         let mut s = state.borrow_mut();
         if idx >= s.workspaces.len() || idx == s.active_idx {
             return;
@@ -5449,6 +5673,11 @@ fn switch_workspace(state: &State, idx: usize) {
         let stack = s.stack.clone();
         let stack_name = format!("ws-{}", s.workspaces[idx].id);
         let focus_root = s.workspaces[idx].root.clone();
+        // Treat the workspace switch as the user acknowledging any pending
+        // turn-complete signals for tabs in this workspace. Reconcile no
+        // longer auto-clears, so without this explicit clear the blue tint
+        // would persist forever on cross-workspace attention.
+        let attn_tabs_to_clear = pane::workspace_tab_ids(&focus_root);
 
         let unread_handles = if s.workspaces[idx].unread {
             let ws = &mut s.workspaces[idx];
@@ -5462,7 +5691,13 @@ fn switch_workspace(state: &State, idx: usize) {
             None
         };
 
-        (stack, stack_name, unread_handles, focus_root)
+        (
+            stack,
+            stack_name,
+            unread_handles,
+            focus_root,
+            attn_tabs_to_clear,
+        )
     };
 
     stack.set_visible_child_name(&stack_name);
@@ -5479,6 +5714,10 @@ fn switch_workspace(state: &State, idx: usize) {
         if let Some(row_box) = sidebar_row.child() {
             row_box.remove_css_class("limux-sidebar-row-unread");
         }
+    }
+
+    for tab_id in attn_tabs_to_clear {
+        crate::limux_tab_sidecar::clear_attention(&tab_id);
     }
 
     reconcile_attention_now(state);
