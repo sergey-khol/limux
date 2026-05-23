@@ -1,4 +1,5 @@
 mod app_config;
+mod appearance;
 mod control_bridge;
 mod css;
 mod ghostty_config;
