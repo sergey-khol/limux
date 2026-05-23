@@ -6,6 +6,7 @@ mod keybind_editor;
 mod layout_state;
 mod limux_tab_sidecar;
 mod pane;
+mod paned;
 mod settings_editor;
 mod shortcut_config;
 mod split_tree;

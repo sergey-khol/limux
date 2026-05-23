@@ -7,10 +7,10 @@ use gtk4 as gtk;
 
 use crate::layout_state::{self, LayoutNodeState, PaneState, SplitOrientation, SplitState};
 use crate::pane;
-use crate::window::{
+use crate::paned::{
     apply_split_ratio_after_layout, attach_split_position_persistence, update_split_ratio_state,
-    State,
 };
+use crate::window::State;
 
 // ---------------------------------------------------------------------------
 // SplitNode — runtime data model for the split tree
