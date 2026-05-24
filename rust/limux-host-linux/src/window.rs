@@ -157,6 +157,16 @@ pub(crate) struct AppState {
     /// each call `recent_sessions()` (which tail-reads every transcript on disk)
     /// independently per trigger, doubling the heaviest cost in the refresh.
     recent_sessions_pool: Vec<crate::limux_tab_sidecar::RecentSession>,
+    /// Current search query for the Recent Sessions section. Empty string
+    /// means "show top-N by recency" (default). Non-empty filters the full
+    /// pool (which already covers every session on disk, not just the
+    /// recently-rendered top-10).
+    recent_sessions_query: Rc<RefCell<String>>,
+    /// Per-transcript lowercased-prompt cache for search. Keyed by transcript
+    /// path; the stored mtime invalidates the entry when the file changes.
+    /// Built lazily on first search hit, reused across keystrokes.
+    recent_sessions_search_cache:
+        Rc<RefCell<std::collections::HashMap<String, (std::time::SystemTime, String)>>>,
     /// `gio::FileMonitor` watching `~/.config/limux-tabs/`. Holding it keeps
     /// the inotify subscription alive; dropping unsubscribes.
     _sidecar_monitor: Option<gio::FileMonitor>,
@@ -762,12 +772,29 @@ pub fn build_window(app: &adw::Application) {
     recent_sessions_section.add_css_class("limux-recent-section");
     recent_sessions_section.set_visible(false);
 
+    // Title row: "RECENT SESSIONS" label on the left, search entry on the
+    // right (`hexpand`s into the remaining space). Sharing one row keeps
+    // vertical real estate tight — the section is already inside a nested
+    // paned slot, so every saved row counts.
+    let recent_sessions_title_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    recent_sessions_title_row.add_css_class("limux-recent-title-row");
     let recent_sessions_title = gtk::Label::builder()
         .label("RECENT SESSIONS")
         .xalign(0.0)
         .build();
     recent_sessions_title.add_css_class("limux-recent-title");
-    recent_sessions_section.append(&recent_sessions_title);
+    recent_sessions_title_row.append(&recent_sessions_title);
+
+    let recent_sessions_search = gtk::SearchEntry::builder()
+        .placeholder_text("Search…")
+        .hexpand(true)
+        .build();
+    recent_sessions_search.add_css_class("limux-recent-search");
+    recent_sessions_title_row.append(&recent_sessions_search);
+    recent_sessions_section.append(&recent_sessions_title_row);
 
     let recent_sessions_rows = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -775,10 +802,21 @@ pub fn build_window(app: &adw::Application) {
         .build();
     recent_sessions_rows.add_css_class("limux-recent-rows");
 
+    // Size the rows viewport to its content. `propagate_natural_height`
+    // makes the scroll request its content's natural height (not the full
+    // pane slot); `valign=Start` + `vexpand=false` keep it from stretching
+    // past that when the pane is taller than the rows need — extra space
+    // sits below the rows instead of being absorbed by the scroll. When
+    // the pane is shorter than the content, GTK clamps the allocation
+    // and the inner scrollbar takes over. The section pane itself stays
+    // user-controllable; the Paned divider position is never touched by
+    // refresh.
     let recent_sessions_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::Automatic)
-        .vexpand(true)
+        .propagate_natural_height(true)
+        .vexpand(false)
+        .valign(gtk::Align::Start)
         .child(&recent_sessions_rows)
         .build();
     recent_sessions_section.append(&recent_sessions_scroll);
@@ -879,6 +917,8 @@ pub fn build_window(app: &adw::Application) {
         recent_sessions_rows: recent_sessions_rows.clone(),
         recent_sessions_snapshot: Vec::new(),
         recent_sessions_pool: Vec::new(),
+        recent_sessions_query: Rc::new(RefCell::new(String::new())),
+        recent_sessions_search_cache: Rc::new(RefCell::new(std::collections::HashMap::new())),
         _sidecar_monitor: None,
         _theme_portal_signal: None,
         _theme_gnome_settings: None,
@@ -898,6 +938,22 @@ pub fn build_window(app: &adw::Application) {
             show_sidebar_title_context_menu(&state_for_menu, &title_anchor, x, y);
         });
         sidebar_title.add_controller(right_click);
+    }
+
+    // Recent Sessions search bar — type to filter the full on-disk pool.
+    // SearchEntry already debounces (`search-changed` fires ~150 ms after the
+    // last keystroke), so we can call refresh_recent_sessions_section
+    // synchronously without batching ourselves.
+    {
+        let state_for_search = state.clone();
+        recent_sessions_search.connect_search_changed(move |entry| {
+            let text = entry.text().to_string();
+            {
+                let s = state_for_search.borrow();
+                *s.recent_sessions_query.borrow_mut() = text;
+            }
+            refresh_recent_sessions_section(&state_for_search);
+        });
     }
 
     {
@@ -1250,9 +1306,23 @@ fn reconcile_attention_now(state: &State) {
 /// Rebuild the "Recent Sessions" sidebar section from the latest sidecar +
 /// transcript data. Called at startup and whenever the sidecar dir changes.
 fn refresh_recent_sessions_section(state: &State) {
-    /// Show 10 most recent sessions; ScrolledWindow max-height caps the
-    /// visible portion at ~5 rows, so the rest are reachable by scrolling.
-    const MAX_ROWS: usize = 10;
+    /// Default cap (no search): 12 most recent. Past that, the inner
+    /// scrollbar takes over.
+    const MAX_ROWS_DEFAULT: usize = 12;
+    /// Same cap in search mode — once we have 10 matches we stop scanning,
+    /// which also means we don't have to read the full transcript of every
+    /// session on disk for a hot keystroke.
+    const MAX_ROWS_SEARCH: usize = 10;
+    /// Per-transcript byte cap when building the prompt haystack. 2 MiB
+    /// covers virtually every claude/codex transcript; larger files get
+    /// their tail scanned (which is where the recent prompts live anyway).
+    const TRANSCRIPT_SCAN_BYTES: usize = 2 * 1024 * 1024;
+
+    // Read the live search query. Empty means "default top-N by recency";
+    // non-empty switches to filter mode against the full on-disk pool.
+    let query_raw: String = state.borrow().recent_sessions_query.borrow().clone();
+    let query = query_raw.trim().to_lowercase();
+    let is_searching = !query.is_empty();
 
     // Start from the cached pool (the full deduped, transcript-filtered set
     // from recent_sessions). Then augment with any live tabs whose session
@@ -1286,7 +1356,85 @@ fn refresh_recent_sessions_section(state: &State) {
     };
     sessions.extend(live_extras);
     sessions.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
-    sessions.truncate(MAX_ROWS);
+
+    // Track whether there is anything at all on disk (or live). If the pool
+    // is truly empty AND we're not searching, we hide the section entirely
+    // — that preserves the pre-search behavior of not taking up sidebar
+    // real estate when no sessions exist yet. If the user is searching,
+    // we keep the section visible so they can see their own input even
+    // when no rows match.
+    let has_any_session = !sessions.is_empty();
+
+    if is_searching {
+        // Tokens are AND-combined: every whitespace-separated piece of the
+        // query must appear in the haystack. Cheap-match round first
+        // (title/cwd/description/session_id/tool) — covers most queries
+        // without any extra disk reads. Falls back to reading the full
+        // transcript only when the cheap fields don't already prove a
+        // match. Cache lowercased transcripts per path, invalidated by
+        // mtime, so successive keystrokes for the same session reuse the
+        // parsed body.
+        let tokens: Vec<String> = query.split_whitespace().map(|t| t.to_string()).collect();
+        let cache = state.borrow().recent_sessions_search_cache.clone();
+        let mut matched: Vec<crate::limux_tab_sidecar::RecentSession> =
+            Vec::with_capacity(MAX_ROWS_SEARCH);
+        for session in sessions.into_iter() {
+            if matched.len() >= MAX_ROWS_SEARCH {
+                break;
+            }
+            let cheap = format!(
+                "{}\n{}\n{}\n{}\n{}",
+                session.title.to_lowercase(),
+                session.description.to_lowercase(),
+                session.cwd.to_lowercase(),
+                session.session_id.to_lowercase(),
+                session.tool.to_lowercase(),
+            );
+            let cheap_hit = tokens.iter().all(|tok| cheap.contains(tok));
+            if cheap_hit {
+                matched.push(session);
+                continue;
+            }
+            // Deep search: load the transcript prompt body (cached) and
+            // re-check the AND-token rule with the body appended to the
+            // cheap haystack.
+            if session.transcript_path.is_empty() {
+                continue;
+            }
+            let mtime = crate::limux_tab_sidecar::transcript_mtime(&session.transcript_path);
+            let body = {
+                let mut cache = cache.borrow_mut();
+                let entry = cache.get(&session.transcript_path).cloned();
+                let needs_refresh = match (&entry, mtime) {
+                    (Some((cached_mtime, _)), Some(now)) => *cached_mtime != now,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                if needs_refresh {
+                    let fresh = crate::limux_tab_sidecar::transcript_prompt_haystack(
+                        &session.transcript_path,
+                        &session.tool,
+                        TRANSCRIPT_SCAN_BYTES,
+                    )
+                    .unwrap_or_default();
+                    let stamp = mtime.unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    cache.insert(session.transcript_path.clone(), (stamp, fresh.clone()));
+                    fresh
+                } else {
+                    entry.map(|(_, body)| body).unwrap_or_default()
+                }
+            };
+            if body.is_empty() {
+                continue;
+            }
+            if tokens.iter().all(|tok| cheap.contains(tok) || body.contains(tok)) {
+                matched.push(session);
+            }
+        }
+        sessions = matched;
+    } else {
+        sessions.truncate(MAX_ROWS_DEFAULT);
+    }
 
     // Swap pool entries' tab_ids to live tab_ids sharing the same session_id
     // when possible. See refresh_workspace_sessions for the rationale: a
@@ -1379,8 +1527,17 @@ fn refresh_recent_sessions_section(state: &State) {
         rows.remove(&child);
     }
 
-    if sessions.is_empty() {
+    // Visibility: hide the section only when there are no sessions on disk
+    // at all AND no active search query. While searching, keep the section
+    // visible even with zero matches so the user can still see/clear their
+    // query — otherwise the search bar would vanish the moment they typed
+    // a non-matching character.
+    if !has_any_session && !is_searching {
         section.set_visible(false);
+        return;
+    }
+    if sessions.is_empty() {
+        section.set_visible(true);
         return;
     }
 

@@ -91,6 +91,10 @@ pub struct RecentSession {
     pub description: String,
     /// Last activity time — transcript file mtime if available, else sidecar mtime.
     pub last_activity: std::time::SystemTime,
+    /// Path to the agent's JSONL transcript on disk (empty if the sidecar
+    /// didn't record one). Exposed so the search bar can read the file body
+    /// to match against every prompt, not just the cached description.
+    pub transcript_path: String,
 }
 
 pub struct ResumePlan {
@@ -218,6 +222,7 @@ pub fn session_for_tab(tab_id: &str) -> Option<RecentSession> {
         title,
         description,
         last_activity,
+        transcript_path: sidecar.transcript_path,
     })
 }
 
@@ -524,6 +529,7 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
                 title,
                 description,
                 last_activity: c.last_activity,
+                transcript_path: c.transcript_path,
             }
         })
         .collect()
@@ -610,6 +616,68 @@ fn session_description(path: &str, tool: &str) -> Option<String> {
     latest_ai_title
         .or(latest_last_prompt)
         .or(latest_user_message)
+}
+
+/// Read up to `max_bytes` of `path` and return every user-prompt text body
+/// concatenated, lowercased, with internal "user" turns (slash-commands,
+/// system reminders, env blobs) stripped. Used by the Recent Sessions
+/// search bar to match against full conversation bodies, not just the
+/// cached one-line description.
+///
+/// Returns `None` if the file can't be opened or contains no user prompts.
+pub fn transcript_prompt_haystack(path: &str, tool: &str, max_bytes: usize) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    let bytes = read_tail(Path::new(path), max_bytes).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+
+    let skip_prefixes = [
+        "<command-name>",
+        "<local-command-caveat>",
+        "<system-reminder>",
+        "<environment_context>",
+        "<command-stdout>",
+    ];
+
+    let mut out = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let extracted = match tool {
+            "codex" => extract_codex_user_text(&value),
+            _ => extract_claude_user_text(&value),
+        };
+        let Some(raw) = extracted else { continue };
+        let raw_trim = raw.trim();
+        if raw_trim.is_empty() {
+            continue;
+        }
+        if skip_prefixes.iter().any(|p| raw_trim.starts_with(p)) {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(raw_trim);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out.to_lowercase())
+}
+
+/// Mtime of `path`, used as the cache key for `transcript_prompt_haystack`.
+pub fn transcript_mtime(path: &str) -> Option<std::time::SystemTime> {
+    if path.is_empty() {
+        return None;
+    }
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 /// Read the last `max_bytes` of `path`. Drops a leading partial line so the

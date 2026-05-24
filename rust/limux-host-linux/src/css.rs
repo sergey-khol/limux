@@ -271,12 +271,25 @@ row:selected .limux-ws-path {
 .limux-recent-section {
     padding-top: 2px;
 }
+.limux-recent-title-row {
+    margin: 4px 8px 4px 12px;
+}
 .limux-recent-title {
     color: alpha(@window_fg_color, 0.55);
     font-size: 11px;
     font-weight: 600;
     letter-spacing: 1px;
-    margin: 4px 12px 4px 12px;
+}
+.limux-recent-search {
+    min-height: 22px;
+    font-size: 11px;
+    padding: 0 4px;
+}
+.limux-recent-search > text {
+    min-height: 22px;
+}
+.limux-recent-search image {
+    -gtk-icon-size: 12px;
 }
 .limux-recent-row {
     background: transparent;
