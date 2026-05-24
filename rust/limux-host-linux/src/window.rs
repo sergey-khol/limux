@@ -114,6 +114,10 @@ pub(crate) struct AppState {
         Rc<RefCell<std::collections::HashMap<String, (std::time::SystemTime, String)>>>,
     /// Holding keeps the inotify subscription on `~/.config/limux-tabs/` alive.
     _sidecar_monitor: Option<gio::FileMonitor>,
+    /// True once we've asked the WM for taskbar attention; cleared on focus
+    /// (KWin auto-stops pulsating then anyway). Edge-triggers `window.present()`
+    /// so we don't re-trigger every reconcile.
+    attention_requested: Cell<bool>,
     pub(crate) _theme_portal_signal: Option<gio::SignalSubscription>,
     _theme_gnome_settings: Option<gio::Settings>,
     _theme_gnome_signal: Option<glib::SignalHandlerId>,
@@ -797,6 +801,7 @@ pub fn build_window(app: &adw::Application) {
         recent_sessions_query: Rc::new(RefCell::new(String::new())),
         recent_sessions_search_cache: Rc::new(RefCell::new(std::collections::HashMap::new())),
         _sidecar_monitor: None,
+        attention_requested: Cell::new(false),
         _theme_portal_signal: None,
         _theme_gnome_settings: None,
         _theme_gnome_signal: None,
@@ -1909,6 +1914,7 @@ fn reconcile_attention_highlight(
         std::collections::HashSet::new()
     };
 
+    let mut any_attn = false;
     for ws in s.workspaces.iter() {
         let tab_ids = pane::workspace_tab_ids(&ws.root);
         let mut row_attn = false;
@@ -1926,6 +1932,20 @@ fn reconcile_attention_highlight(
         }
         apply_row_class(&ws.sidebar_row, ATTENTION_CSS_CLASS, row_attn);
         apply_row_class(&ws.sidebar_row, WORKING_CSS_CLASS, row_working);
+        any_attn |= row_attn;
+    }
+    // Taskbar urgency: ask Plasma/KWin to highlight the limux entry when an
+    // agent has *finished* a turn (any_attn) and the window is unfocused.
+    // `working` is intentionally not urgent — the agent is still busy, the
+    // user doesn't need to look yet. GTK4 has no `set_urgency_hint`; the
+    // standard route is `window.present()` without a recent activation token,
+    // which KWin maps to "demand attention" (pulsating taskbar entry).
+    if any_attn && !window_focused && !s.attention_requested.get() {
+        window.present();
+        s.attention_requested.set(true);
+    }
+    if !any_attn || window_focused {
+        s.attention_requested.set(false);
     }
     drop(s);
 
