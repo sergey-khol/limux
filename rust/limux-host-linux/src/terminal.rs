@@ -16,16 +16,12 @@ use std::time::Duration;
 
 use limux_ghostty_sys::*;
 
-// ---------------------------------------------------------------------------
-// Global Ghostty app singleton
-// ---------------------------------------------------------------------------
-
 struct GhosttyState {
     app: ghostty_app_t,
     background_opacity: f64,
 }
 
-// Safety: ghostty_app_t is thread-safe for the operations we perform
+// Safety: ghostty_app_t is thread-safe for the operations we perform.
 unsafe impl Send for GhosttyState {}
 unsafe impl Sync for GhosttyState {}
 
@@ -39,7 +35,6 @@ type DesktopNotificationCallback = dyn Fn(&str, &str);
 type VoidCallback = dyn Fn();
 type WidgetCallback = dyn Fn(&gtk::Widget);
 
-/// Per-surface state, stored in a global registry keyed by surface pointer.
 struct SurfaceEntry {
     gl_area: gtk::GLArea,
     toast_overlay: gtk::Overlay,
@@ -171,9 +166,7 @@ impl TerminalHandle {
         surface.is_some()
     }
 
-    /// Inject text into the terminal surface for control-socket requests and
-    /// drag/drop payloads. Ghostty treats this as pasted text, which matches
-    /// the current control protocol semantics.
+    /// Ghostty treats this as pasted text (bracketed paste applies).
     pub fn send_text(&self, text: &str) {
         if let Some(surface) = *self.surface_cell.borrow() {
             unsafe {
@@ -182,21 +175,16 @@ impl TerminalHandle {
         }
     }
 
-    /// Type a shell command into the surface and submit it. The command body
-    /// goes through Ghostty's text/paste path so the shell sees the literal
-    /// characters; submission then comes from a synthetic Enter key event so
-    /// bracketed paste doesn't swallow the line break.
+    /// Paste body via text path then send synthetic Enter — bracketed paste
+    /// would otherwise swallow the line break.
     pub fn run_shell_command(&self, command: &str) {
         self.send_text(command);
         self.press_enter();
     }
 
-    /// Synthesize a press of the Enter key. Ghostty's `keycode` is the
-    /// PLATFORM-NATIVE keycode (xkb on Linux), used to resolve the physical
-    /// `Key` via `keycodes.entries`. The `GHOSTTY_KEY_*` constants in our FFI
-    /// header are *enum indices*, not keycodes — passing them here makes
-    /// Ghostty fall back to `unidentified` and the keystroke has no effect.
-    /// xkb keycode 36 = Enter on Linux.
+    /// `keycode` must be the platform-native xkb keycode (36=Enter), not a
+    /// `GHOSTTY_KEY_*` enum — those are indices and Ghostty treats them as
+    /// unidentified, dropping the keystroke.
     fn press_enter(&self) {
         let Some(surface) = *self.surface_cell.borrow() else {
             return;
@@ -217,9 +205,8 @@ impl TerminalHandle {
         drop(cr);
     }
 
-    /// Send Ctrl+C as a synthetic key event so the foreground process in the
-    /// pty receives SIGINT. Same `keycode` caveat as `press_enter` — this is
-    /// the xkb native keycode (54 = `c` on Linux), not `GHOSTTY_KEY_C`.
+    /// Synthetic Ctrl+C → SIGINT. Same xkb-native-keycode caveat as
+    /// `press_enter` (54 = `c` on Linux).
     pub fn interrupt_foreground(&self) {
         let Some(surface) = *self.surface_cell.borrow() else {
             return;
@@ -238,12 +225,9 @@ impl TerminalHandle {
         }
     }
 
-    /// Paste from the system clipboard. If the clipboard holds image data
-    /// (CopyQ screenshot, browser drag, etc.), synthesize a literal Ctrl+V
-    /// (0x16) into the PTY so the foreground process — typically a CLI agent
-    /// like Claude Code or Codex — reads the image bytes from the system
-    /// clipboard via wl-paste/xclip. Otherwise fall through to Ghostty's
-    /// text/paste action so bracketed paste behaves normally.
+    /// If clipboard holds an image, send raw Ctrl+V (0x16) so a CLI agent
+    /// (claude/codex) can read image bytes via wl-paste/xclip. Otherwise use
+    /// Ghostty's paste action (bracketed paste).
     pub fn paste_clipboard_smart(&self) -> bool {
         if clipboard_has_image_now() {
             if let Some(surface) = *self.surface_cell.borrow() {
@@ -420,7 +404,7 @@ fn load_ghostty_config() -> ghostty_config_t {
     }
 }
 
-/// Initialize the global Ghostty app. Must be called once before creating surfaces.
+/// Must be called once before creating surfaces.
 pub fn init_ghostty() {
     GHOSTTY.get_or_init(|| {
         unsafe {
@@ -444,11 +428,8 @@ pub fn init_ghostty() {
 
         let app = unsafe { ghostty_app_new(&runtime_config, config) };
 
-        // Ghostty's GTK apprt calls core_app.tick() on every GLib main
-        // loop iteration to drain the app mailbox (which includes
-        // redraw_surface messages from the renderer thread). The renderer
-        // thread pushes these messages but doesn't wake the app.
-        // We replicate this with a high-frequency timer (~8ms ≈ 120Hz).
+        // High-frequency tick (~120Hz) drains the app mailbox: renderer
+        // thread pushes redraw_surface messages without waking the app.
         glib::timeout_add_local(std::time::Duration::from_millis(8), move || {
             unsafe { ghostty_app_tick(app) };
             glib::ControlFlow::Continue
@@ -523,10 +504,6 @@ pub fn sync_color_scheme(dark: bool) {
     });
 }
 
-// ---------------------------------------------------------------------------
-// Runtime callbacks (C ABI)
-// ---------------------------------------------------------------------------
-
 fn claim_wakeup_idle_slot(flag: &AtomicBool) -> bool {
     !flag.swap(true, Ordering::AcqRel)
 }
@@ -536,8 +513,8 @@ fn release_wakeup_idle_slot(flag: &AtomicBool) {
 }
 
 unsafe extern "C" fn ghostty_wakeup_cb(_userdata: *mut c_void) {
-    // Collapse renderer wakeups to a single pending idle source so text floods
-    // do not enqueue unbounded GTK callbacks on the main thread.
+    // Coalesce renderer wakeups to one pending idle so text floods don't
+    // enqueue unbounded GTK callbacks on the main thread.
     if claim_wakeup_idle_slot(&WAKEUP_IDLE_QUEUED) {
         glib::idle_add_once(|| {
             release_wakeup_idle_slot(&WAKEUP_IDLE_QUEUED);
@@ -652,17 +629,17 @@ unsafe extern "C" fn ghostty_action_cb(
             true
         }
         GHOSTTY_ACTION_SHOW_CHILD_EXITED => {
-            // Return false so Ghostty falls back to its in-terminal "process
-            // exited" message. With `wait-after-command=true` (set whenever we
-            // pass a custom command — e.g. claude / codex from the sidebar
-            // buttons), the surface stays up until the user dismisses it with
-            // a keypress. Tab removal happens later via close_surface_cb.
+            // GOTCHA: fires unconditionally on child exit — NOT "close tab now".
+            // Returning false lets Ghostty show its in-terminal "process
+            // exited" message (with wait-after-command=true the surface stays
+            // up until a keypress). Tab removal happens later via
+            // close_surface_cb. Do NOT call on_close here — an earlier version
+            // did and tabs vanished the instant any agent exited.
             false
         }
         GHOSTTY_ACTION_COMMAND_FINISHED => {
-            // Shell-integration OSC 133;D — a command finished (any exit code,
-            // including SIGINT'd). Used by the pin-command UI to flip the
-            // tab's icon back to "stopped" without the user having to click.
+            // OSC 133;D — command finished (any exit code, incl. SIGINT).
+            // Pin-command UI uses this to flip the icon back to "stopped".
             if target.tag == GHOSTTY_TARGET_SURFACE {
                 let surface_key = unsafe { target.target.surface } as usize;
                 glib::idle_add_local_once(move || {
@@ -730,13 +707,12 @@ unsafe extern "C" fn ghostty_read_clipboard_cb(
     let clipboard = clipboard_from_type(&display, clipboard_type);
 
     clipboard.read_text_async(gtk::gio::Cancellable::NONE, move |result| {
-        // Get clipboard text, defaulting to empty string on failure
         let text = result
             .ok()
             .flatten()
             .map(|s| s.to_string())
             .unwrap_or_default();
-        // Replace interior null bytes so CString doesn't fail
+        // Strip interior NULs so CString::new doesn't fail.
         let clean = text.replace('\0', "");
         if let Ok(cstr) = CString::new(clean) {
             unsafe {
@@ -782,13 +758,10 @@ fn clipboard_has_image_now() -> bool {
     clipboard_formats_include_image(mime_types.iter().map(|m| m.as_str()))
 }
 
-/// Write a raw `0x16` (Ctrl+V) byte directly to the PTY by invoking Ghostty's
-/// `text:` binding action. We can't use `ghostty_surface_key` here because any
-/// user-configured `keybind = ctrl+v=paste_from_clipboard` would re-match the
-/// synthesized event and swallow it (the host's clipboard_has_text_cb returns
-/// false for image clipboards, so the paste action no-ops). The `.text`
-/// action bypasses the keybind matcher and skips bracketed-paste wrapping —
-/// see ghostty/src/Surface.zig `.text => |data|` (queueIo write).
+/// Write raw 0x16 to the PTY via the `text:` binding action. Can't use
+/// `ghostty_surface_key` — a user `keybind = ctrl+v=paste_from_clipboard`
+/// would re-match and the paste no-ops on image clipboards. `text:` bypasses
+/// the keybind matcher and skips bracketed-paste wrapping.
 fn send_synthetic_ctrl_v(surface: ghostty_surface_t) {
     surface_action(Some(surface), "text:\\x16");
 }
@@ -858,7 +831,6 @@ unsafe extern "C" fn ghostty_write_clipboard_cb(
         None => return,
     };
 
-    // Write to the requested clipboard
     let clipboard = if clipboard_type == GHOSTTY_CLIPBOARD_SELECTION {
         display.primary_clipboard()
     } else {
@@ -866,14 +838,13 @@ unsafe extern "C" fn ghostty_write_clipboard_cb(
     };
     clipboard.set_text(&text);
 
-    // Also set the other clipboard for convenience
+    // Mirror to the other clipboard for convenience.
     if clipboard_type == GHOSTTY_CLIPBOARD_SELECTION {
         display.clipboard().set_text(&text);
     } else {
         display.primary_clipboard().set_text(&text);
     }
 
-    // Show "Copied to clipboard" toast on the surface's overlay
     let surface_key = match unsafe { clipboard_surface_from_userdata(userdata) } {
         Some(surface) => surface as usize,
         None => return,
@@ -902,26 +873,18 @@ unsafe extern "C" fn ghostty_close_surface_cb(userdata: *mut c_void, _process_al
     });
 }
 
-// ---------------------------------------------------------------------------
-// Surface creation
-// ---------------------------------------------------------------------------
-
 pub struct TerminalCallbacks {
     pub on_title_changed: Box<TitleChangedCallback>,
     pub on_pwd_changed: Box<PwdChangedCallback>,
     pub on_desktop_notification: Box<DesktopNotificationCallback>,
     pub on_bell: Box<VoidCallback>,
     pub on_close: Box<VoidCallback>,
-    /// Fires when shell-integration reports a command finished (OSC 133;D).
-    /// limux uses this to flip a tab's pin-command "active" state back off
-    /// when the user kills the foreground process inside the terminal.
+    /// OSC 133;D — pin-command UI flips icon back to stopped.
     pub on_command_finished: Box<VoidCallback>,
-    /// Fires when the user types plain Enter (no modifiers) at the terminal.
-    /// Optimistic paired with `on_command_finished`: any user-pressed Enter in
-    /// a pin-command tab flips the icon green; `command_finished` flips it
-    /// back when the command exits. Empty Enters at a prompt won't fire
-    /// `command_finished` (bash skips OSC 133;D for those), so the icon may
-    /// stick green until the next real command runs — acceptable tradeoff.
+    /// Plain Enter (no mods). Paired optimistically with `on_command_finished`:
+    /// any Enter flips pin-command icon green, finish flips it back. Empty
+    /// Enter at a prompt skips OSC 133;D in bash, so icon may stay green
+    /// until next real command — acceptable.
     pub on_user_enter: Box<VoidCallback>,
     pub on_open_browser_here: Box<VoidCallback>,
     pub on_split_right: Box<VoidCallback>,
@@ -936,14 +899,12 @@ pub struct TerminalOptions {
     pub command: Option<String>,
 }
 
-/// Default font-size from ghostty config (cached on first access).
 pub(crate) fn default_font_size() -> f32 {
     use std::sync::OnceLock;
     static SIZE: OnceLock<f32> = OnceLock::new();
     *SIZE.get_or_init(crate::ghostty_config::read_font_size)
 }
 
-/// Create a new Ghostty-powered terminal widget.
 /// Returns an Overlay (GLArea + toast layer) for embedding in the pane.
 pub fn create_terminal(
     working_directory: Option<&str>,
@@ -953,9 +914,8 @@ pub fn create_terminal(
     let gl_area = gtk::GLArea::new();
     gl_area.set_hexpand(true);
     gl_area.set_vexpand(true);
-    // auto_render=true ensures GTK continuously redraws the GLArea,
-    // which forces its internal FBO to match the current allocation.
-    // With auto_render=false, the FBO may stay at the initial size.
+    // auto_render=true forces GTK to keep the GLArea's FBO sized to the
+    // current allocation; with false the FBO can stay at the initial size.
     gl_area.set_auto_render(true);
     gl_area.set_focusable(true);
     gl_area.set_can_focus(true);
@@ -974,7 +934,7 @@ pub fn create_terminal(
     let clipboard_context_cell: Rc<Cell<*mut ClipboardContext>> =
         Rc::new(Cell::new(ptr::null_mut()));
 
-    // Create overlay early so closures can capture it for toast notifications
+    // Overlay created early so closures can capture it for toasts.
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(&gl_area));
     overlay.set_hexpand(true);
@@ -1059,7 +1019,6 @@ pub fn create_terminal(
         });
     }
 
-    // On realize: create the Ghostty surface
     {
         let gl = gl_area.clone();
         let overlay_for_map = overlay.clone();
@@ -1076,9 +1035,8 @@ pub fn create_terminal(
                 return;
             }
 
-            // If the surface already exists (reparenting from a split),
-            // reinitialize the GL renderer with the new GL context while
-            // preserving the terminal/pty state.
+            // Surface already exists → reparenting from a split. Rebind GL
+            // renderer to the new context, preserve terminal/pty state.
             if let Some(surface) = *surface_cell.borrow() {
                 unsafe { ghostty_surface_display_realized(surface) };
                 gl_area.queue_render();
@@ -1107,11 +1065,11 @@ pub fn create_terminal(
                 config.working_directory = cwd.as_ptr();
             }
 
-            // Ghostty stores `config.command` as a shallow slice into our
-            // C-string and doesn't actually use it until the io thread spawns
-            // the child process — long after `ghostty_surface_new` returns.
-            // We must keep the bytes alive for the lifetime of the surface.
-            // Leaking is the simplest correct option (a few bytes per tab).
+            // FFI lifetime: `config.command` is stored as a shallow slice and
+            // used later by the io thread when it spawns the child — long
+            // after `ghostty_surface_new` returns. Dropping the CString early
+            // = use-after-free (ghostty execs random bytes). Leak it; cost is
+            // a few bytes per tab. (`config.env_vars` IS copied — see below.)
             if let Some(ref cmd_str) = resume_command {
                 if let Ok(c_command) = CString::new(cmd_str.as_str()) {
                     let leaked: &'static CStr = Box::leak(c_command.into_boxed_c_str());
@@ -1119,6 +1077,10 @@ pub fn create_terminal(
                 }
             }
 
+            // Inject LIMUX_TAB_ID into the spawned shell so SessionStart hooks
+            // can write the per-tab sidecar. Safe to drop after
+            // `ghostty_surface_new`: Ghostty dupeZ-copies keys/values into its
+            // arena (embedded.zig:580), unlike `config.command` above.
             let env_keepalive: Vec<(CString, CString)> = tab_id_for_env
                 .as_ref()
                 .and_then(|id| CString::new(id.as_str()).ok())
@@ -1152,7 +1114,6 @@ pub fn create_terminal(
             }
             clipboard_context_cell.set(clipboard_context);
 
-            // Apply saved font size (if different from ghostty default)
             if let Some(size) = saved_font_size {
                 let action = format!("set_font_size:{size}");
                 unsafe {
@@ -1164,8 +1125,7 @@ pub fn create_terminal(
                 }
             }
 
-            // Set initial size — GLArea gives unscaled CSS pixels,
-            // Ghostty handles scaling internally via content_scale.
+            // GLArea gives unscaled CSS pixels; Ghostty scales via content_scale.
             let alloc = gl_area.allocation();
             let w = alloc.width() as u32;
             let h = alloc.height() as u32;
@@ -1236,12 +1196,10 @@ pub fn create_terminal(
                 ghostty_surface_set_focus(surface, true);
             }
 
-            // Grab GTK focus so key events reach this widget.
             request_terminal_focus(gl_area, &had_focus);
         });
     }
 
-    // On render: draw the surface.
     {
         let surface_cell = surface_cell.clone();
         gl_area.connect_render(move |_gl_area, _context| {
@@ -1252,11 +1210,8 @@ pub fn create_terminal(
         });
     }
 
-    // On resize: update Ghostty's terminal grid size and queue a redraw.
-    // The actual GL viewport is set by GTK when the render signal fires,
-    // so we must NOT call ghostty_surface_draw here — the viewport would
-    // still be the old size. Instead we queue_render() and let the render
-    // callback draw with the correct viewport.
+    // queue_render only: drawing here would use the stale GL viewport
+    // (GTK sets the new one when the render signal fires).
     {
         let surface_cell = surface_cell.clone();
         let gl_for_resize = gl_area.clone();
@@ -1284,12 +1239,9 @@ pub fn create_terminal(
         });
     }
 
-    // Keyboard input
-    //
-    // Send key events with the text field populated. Ghostty uses the
-    // text field for actual character input and the keycode for bindings.
-    // Do NOT use ghostty_surface_text() for regular typing — Ghostty
-    // treats that as a paste, causing "pasting..." indicators in apps.
+    // Key events: Ghostty uses `text` for character input and `keycode` for
+    // bindings. Do NOT use ghostty_surface_text() for regular typing — that
+    // path is treated as paste and triggers "pasting..." UI in apps.
     {
         let sc_press = surface_cell.clone();
         let sc_release = surface_cell.clone();
@@ -1344,9 +1296,8 @@ pub fn create_terminal(
                     clear_ghostty_preedit(surface);
                 }
                 ime_state_press.borrow_mut().finish_key_event();
-                // Plain Enter (no Ctrl/Alt/Meta) submits a line. Modifier
-                // chords like Shift+Enter or Ctrl+Enter are common in apps
-                // and shouldn't optimistically flip the pin-command icon.
+                // Plain (or shift+) Enter only — Ctrl/Alt/Meta+Enter chords
+                // are app shortcuts and shouldn't flip the pin-command icon.
                 let is_enter = matches!(
                     keyval,
                     gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter
@@ -1406,7 +1357,7 @@ pub fn create_terminal(
         gl_area.add_controller(key_controller);
     }
 
-    // Mouse buttons (also handles click-to-focus) — skip right-click (handled below)
+    // Mouse buttons + click-to-focus. Right-click is handled separately.
     {
         let surface_cell = surface_cell.clone();
         let click = gtk::GestureClick::new();
@@ -1416,9 +1367,7 @@ pub fn create_terminal(
         let had_focus = had_focus.clone();
         click.connect_pressed(move |gesture, _n, x, y| {
             let btn = gesture.current_button();
-            // Grab keyboard focus on any click
             request_terminal_focus(&gl_for_focus, &had_focus);
-            // Skip right-click — context menu handles it
             if btn == 3 {
                 return;
             }
@@ -1457,7 +1406,6 @@ pub fn create_terminal(
         gl_area.add_controller(click);
     }
 
-    // Right-click context menu
     {
         let sc = surface_cell.clone();
         let callbacks = callbacks.clone();
@@ -1472,7 +1420,6 @@ pub fn create_terminal(
         gl_area.add_controller(right_click);
     }
 
-    // Mouse motion
     {
         let surface_cell = surface_cell.clone();
         let surface_cell_for_enter = surface_cell.clone();
@@ -1481,9 +1428,7 @@ pub fn create_terminal(
         let motion = gtk::EventControllerMotion::new();
         motion.connect_enter(move |ctrl, x, y| {
             if (hover_focus)() {
-                // Match common Hyprland/Omarchy-style focus-follows-mouse behavior:
-                // as soon as the pointer enters a terminal, focus it so typing works
-                // immediately without an extra click.
+                // Focus-follows-mouse (Hyprland/Omarchy style).
                 request_terminal_focus(&gl_for_focus, &had_focus);
             }
 
@@ -1502,7 +1447,6 @@ pub fn create_terminal(
         gl_area.add_controller(motion);
     }
 
-    // Mouse scroll
     {
         let surface_cell = surface_cell.clone();
         let scroll = gtk::EventControllerScroll::new(
@@ -1511,7 +1455,7 @@ pub fn create_terminal(
         scroll.connect_scroll(move |ctrl, dx, dy| {
             if let Some(surface) = *surface_cell.borrow() {
                 let mods = translate_mouse_mods(ctrl.current_event_state());
-                // GTK and Ghostty use opposite scroll conventions — negate both axes
+                // GTK and Ghostty use opposite scroll conventions.
                 unsafe { ghostty_surface_mouse_scroll(surface, -dx, -dy, mods) };
             }
             glib::Propagation::Stop
@@ -1519,7 +1463,6 @@ pub fn create_terminal(
         gl_area.add_controller(scroll);
     }
 
-    // Focus
     {
         let surface_cell = surface_cell.clone();
         let had_focus_enter = had_focus.clone();
@@ -1545,8 +1488,7 @@ pub fn create_terminal(
         gl_area.add_controller(focus_ctrl);
     }
 
-    // File drop: accept files dragged from a file manager and paste their
-    // shell-escaped paths into the terminal.
+    // File drop: paste shell-escaped paths from a file manager.
     {
         let surface_cell = surface_cell.clone();
         let drop_target = gtk::DropTarget::new(
@@ -1572,10 +1514,8 @@ pub fn create_terminal(
         gl_area.add_controller(drop_target);
     }
 
-    // On unrealize: deinit GL resources but keep the surface alive.
-    // GTK unrealizes widgets during reparenting (splits), and we need
-    // the terminal/pty to survive. The GL resources will be recreated
-    // in connect_realize when the widget is re-realized.
+    // Unrealize: drop GL resources but keep the surface (and pty) alive —
+    // GTK unrealizes during split reparenting. realize recreates GL state.
     {
         let surface_cell = surface_cell.clone();
         gl_area.connect_unrealize(move |gl_area| {
@@ -1586,7 +1526,7 @@ pub fn create_terminal(
         });
     }
 
-    // Clean up only when the widget is actually destroyed.
+    // Final cleanup — only fires when the widget is actually destroyed.
     {
         let surface_cell = surface_cell.clone();
         let clipboard_context_cell = clipboard_context_cell.clone();
@@ -1616,10 +1556,6 @@ pub fn create_terminal(
 
     TerminalWidget { overlay, handle }
 }
-
-// ---------------------------------------------------------------------------
-// Context menu
-// ---------------------------------------------------------------------------
 
 /// Send a binding action to every live surface.
 pub(crate) fn broadcast_binding_action(action: &str) {
@@ -1699,7 +1635,6 @@ fn show_terminal_context_menu(
     popover.set_has_arrow(false);
     popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
 
-    // Wire up each button
     let mut child = menu_box.first_child();
     while let Some(widget) = child {
         if let Some(btn) = widget.downcast_ref::<gtk::Button>() {
@@ -1757,10 +1692,6 @@ fn show_terminal_context_menu(
 
     popover.popup();
 }
-
-// ---------------------------------------------------------------------------
-// Key translation
-// ---------------------------------------------------------------------------
 
 fn translate_key_event(
     action: c_int,
@@ -1880,7 +1811,6 @@ fn fallback_unshifted_codepoint(keyval: gtk::gdk::Key) -> u32 {
     }
 }
 
-/// Show a brief "Copied to clipboard" toast at the bottom of the terminal.
 fn show_clipboard_toast(overlay: &gtk::Overlay) {
     let toast = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     toast.set_halign(gtk::Align::Center);
@@ -1914,14 +1844,13 @@ fn show_clipboard_toast(overlay: &gtk::Overlay) {
 
     toast.add_css_class("limux-toast");
     let label = gtk::Label::new(Some("Copied to clipboard"));
-    let close_btn = gtk::Button::with_label("\u{00D7}"); // ×
+    let close_btn = gtk::Button::with_label("\u{00D7}");
     toast.append(&label);
     toast.append(&close_btn);
     toast.set_can_target(false);
 
     overlay.add_overlay(&toast);
 
-    // Close button dismisses immediately
     {
         let t = toast.clone();
         let o = overlay.clone();
@@ -1931,7 +1860,7 @@ fn show_clipboard_toast(overlay: &gtk::Overlay) {
         });
     }
 
-    // Auto-dismiss after 2 seconds
+    // Auto-dismiss after 2s.
     {
         let t = toast.clone();
         let o = overlay.clone();
@@ -1953,8 +1882,7 @@ fn dropped_file_text(file_list: &gtk::gdk::FileList) -> Option<CString> {
     )
 }
 
-/// Bash-escape a path so it can be safely pasted into the terminal without
-/// sending raw control bytes to Ghostty.
+/// Bash-quote so paths can be pasted without sending raw control bytes.
 fn shell_escape_bytes(s: &[u8]) -> Vec<u8> {
     Bash::quote_vec(s)
 }

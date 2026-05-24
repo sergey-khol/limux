@@ -406,7 +406,7 @@ impl Drop for ConnectionSlot {
     }
 }
 
-/// Start the control socket server in a background thread and dispatch each
+/// Run the control socket server on a background thread; dispatches each
 /// command onto the GTK main context.
 pub fn start(dispatch: fn(ControlCommand)) {
     let context = glib::MainContext::default();

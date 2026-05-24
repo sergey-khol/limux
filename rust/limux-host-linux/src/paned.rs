@@ -102,8 +102,8 @@ pub(crate) fn apply_split_ratio_after_layout(
     ratio_cell: Rc<RefCell<f64>>,
     applying: Rc<Cell<bool>>,
 ) {
-    // Capture by value for the initial idle so early position_notify events
-    // (which may corrupt the cell) don't affect it.
+    // Capture by value so early position_notify events can't corrupt the cell
+    // before the initial idle runs.
     let initial_ratio = *ratio_cell.borrow();
 
     let paned_for_idle = paned.clone();

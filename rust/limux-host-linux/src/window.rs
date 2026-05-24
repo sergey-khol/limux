@@ -30,65 +30,37 @@ use crate::shortcut_config::{
 };
 use crate::split_tree::SplitTreeContainer;
 
-// ---------------------------------------------------------------------------
-// State
-// ---------------------------------------------------------------------------
-
 struct Workspace {
     id: String,
     name: String,
-    /// The root widget in the content stack for this workspace.
     root: gtk::Widget,
-    /// Manages the split tree data model and async widget rebuild.
     split_container: Rc<SplitTreeContainer>,
-    /// The sidebar row widget.
     sidebar_row: gtk::ListBoxRow,
-    /// Name label in sidebar row.
     name_label: gtk::Label,
-    /// New-Claude-session icon. Hidden when any tab in this workspace has a
-    /// `pin_command` (the row swaps to the power toggle in that case).
+    /// Hidden when any tab has `pin_command` (row swaps to power toggle).
     claude_button: gtk::Button,
-    /// New-Codex-session icon. Hidden alongside `claude_button` under the same
-    /// rule.
     codex_button: gtk::Button,
-    /// Open-in-IDEA icon. Spawns IntelliJ IDEA on the workspace's folder
-    /// (preferring `folder_path`, falling back to the live cwd). Hidden
-    /// alongside `claude_button` / `codex_button` under the same rule.
+    /// Spawns IDEA on `folder_path` (fallback: live cwd).
     idea_button: gtk::Button,
-    /// Power toggle for pinned-command tabs. Visible only when at least one
-    /// tab in this workspace has a `pin_command`. ON → run all of them; OFF →
-    /// SIGINT all of them.
+    /// Visible only when a tab has `pin_command`. ON→run all, OFF→SIGINT all.
     power_button: gtk::ToggleButton,
-    /// Notification dot in the sidebar row.
     notify_dot: gtk::Label,
-    /// Notification message label in the sidebar row.
     notify_label: gtk::Label,
-    /// Whether this workspace has unread notifications.
     unread: bool,
-    /// Whether this workspace is favorited/pinned to top.
     favorite: bool,
-    /// Optional accent color (hex like "#3584e4") shown as a 4px left border on
-    /// the sidebar row. None = no accent.
+    /// 4px left border on sidebar row. None = no accent.
     custom_color: Option<String>,
-    /// Last known working directory from the terminal (via OSC 7).
+    /// Last cwd from terminal via OSC 7.
     cwd: Rc<RefCell<Option<String>>>,
-    /// The folder path this workspace was opened with.
     folder_path: Option<String>,
-    /// Path label shown below workspace name in sidebar.
     #[allow(dead_code)]
     path_label: gtk::Label,
-    /// Chevron toggle that opens/closes the per-workspace session list.
-    /// Hidden when the workspace has no live agent tabs.
     expander_button: gtk::ToggleButton,
-    /// Animated revealer wrapping the session list.
     sessions_revealer: gtk::Revealer,
-    /// Container repopulated by `refresh_workspace_sessions` with one row per
-    /// live agent tab in this workspace.
     sessions_box: gtk::Box,
-    /// One-shot flag: workspaces restored from disk with `expanded: true` need
-    /// to be re-expanded *after* `refresh_workspace_sessions` has populated
-    /// their session rows (otherwise the refresh would force-collapse them
-    /// when no rows have been added yet). The refresh consumes this flag.
+    /// One-shot: workspaces restored with `expanded: true` must re-expand
+    /// *after* `refresh_workspace_sessions` populates rows (else the refresh
+    /// force-collapses an empty list). Consumed by the refresh.
     restore_expanded: Cell<bool>,
 }
 
@@ -104,36 +76,22 @@ pub(crate) struct AppState {
     shortcuts: Rc<ResolvedShortcutConfig>,
     stack: gtk::Stack,
     sidebar_list: gtk::ListBox,
-    /// ListBox for "command" workspaces (any tab has a `pin_command`). Lives
-    /// in its own resizable section between the main workspaces list and the
-    /// Recent Sessions panel.
+    /// Workspaces that have any tab with `pin_command`.
     commands_list: gtk::ListBox,
-    /// Outer container for the COMMANDS section. Hidden when there are no
-    /// command workspaces.
+    /// Hidden when no command workspaces.
     commands_section: gtk::Box,
-    /// The middle vertical Paned: commands_section (start) / recent_sessions
-    /// (end). Held so the layout helpers can reach it. The outer sidebar
-    /// paned holds workspaces (start) and this middle paned (end).
     #[allow(dead_code)]
     middle_paned: gtk::Paned,
     paned: gtk::Paned,
-    /// Persisted pixel height of the RECENT SESSIONS section. 0 means the
-    /// user hasn't dragged the inner sidebar divider yet — natural sizing
-    /// applies on next show.
+    /// 0 = user never dragged, natural sizing applies.
     recent_sessions_height: Rc<Cell<i32>>,
-    /// Set to true once `apply_recent_sessions_height` has had its first
-    /// chance to apply the persisted position (i.e. allocation is ready).
-    /// Until then, position-notify events from GTK's initial layout pass
-    /// would clobber the loaded value with whatever default position GTK
-    /// chose, so the save handler ignores notifications while this is false.
+    /// One-shot: until first apply finishes (allocation ready), position-notify
+    /// from GTK's initial layout would clobber the loaded value with GTK's default.
     recent_sessions_apply_done: Rc<Cell<bool>>,
-    /// Persisted pixel height of the entire bottom stack (COMMANDS + RECENT
-    /// SESSIONS together). Sampled as `outer_paned.alloc - outer_paned.pos`
-    /// from the outer divider, so it only changes when the user drags the
-    /// workspaces-vs-bottom divider.
+    /// Persisted as `outer_paned.alloc - outer_paned.pos`; only changes when
+    /// user drags the workspaces-vs-bottom divider.
     bottom_stack_height: Rc<Cell<i32>>,
-    /// One-shot flag mirroring `recent_sessions_apply_done` for the outer
-    /// paned divider (workspaces vs. commands+recent stack).
+    /// One-shot mirror of `recent_sessions_apply_done` for the outer divider.
     bottom_stack_apply_done: Rc<Cell<bool>>,
     sidebar_animation: Option<adw::TimedAnimation>,
     sidebar_animation_epoch: u64,
@@ -141,34 +99,20 @@ pub(crate) struct AppState {
     persistence_suspended: bool,
     save_queued: bool,
     workspace_dragging: Option<String>,
-    /// Outer container for the sticky-bottom "Recent Sessions" section. Hidden
-    /// entirely when there are no sessions to show.
+    /// Hidden when no sessions to show.
     recent_sessions_section: gtk::Box,
-    /// Inner box (inside a ScrolledWindow) that holds the row buttons. Cleared
-    /// and repopulated by `refresh_recent_sessions_section` whenever the
-    /// sidecar directory changes.
     recent_sessions_rows: gtk::Box,
-    /// Last sidecar dir snapshot used to decide whether the section needs
-    /// rebuilding. Avoids parsing transcripts on every wakeup.
+    /// Decides whether the section needs rebuilding; avoids re-parsing transcripts every wakeup.
     recent_sessions_snapshot: Vec<(String, std::time::SystemTime)>,
-    /// Cached result of `recent_sessions(usize::MAX)`. Recomputed only when
-    /// `recent_sessions_snapshot` changes. Both `refresh_recent_sessions_section`
-    /// and `refresh_workspace_sessions` read from this — without the cache they
-    /// each call `recent_sessions()` (which tail-reads every transcript on disk)
-    /// independently per trigger, doubling the heaviest cost in the refresh.
+    /// Cache of `recent_sessions(usize::MAX)`. Both refresh functions read this —
+    /// without it each call tail-reads every transcript on disk, doubling the cost.
     recent_sessions_pool: Vec<crate::limux_tab_sidecar::RecentSession>,
-    /// Current search query for the Recent Sessions section. Empty string
-    /// means "show top-N by recency" (default). Non-empty filters the full
-    /// pool (which already covers every session on disk, not just the
-    /// recently-rendered top-10).
+    /// Empty = top-N by recency. Non-empty filters the full pool.
     recent_sessions_query: Rc<RefCell<String>>,
-    /// Per-transcript lowercased-prompt cache for search. Keyed by transcript
-    /// path; the stored mtime invalidates the entry when the file changes.
-    /// Built lazily on first search hit, reused across keystrokes.
+    /// Lowercased-prompt cache keyed by transcript path; mtime invalidates entries.
     recent_sessions_search_cache:
         Rc<RefCell<std::collections::HashMap<String, (std::time::SystemTime, String)>>>,
-    /// `gio::FileMonitor` watching `~/.config/limux-tabs/`. Holding it keeps
-    /// the inotify subscription alive; dropping unsubscribes.
+    /// Holding keeps the inotify subscription on `~/.config/limux-tabs/` alive.
     _sidecar_monitor: Option<gio::FileMonitor>,
     pub(crate) _theme_portal_signal: Option<gio::SignalSubscription>,
     _theme_gnome_settings: Option<gio::Settings>,
@@ -324,10 +268,7 @@ pub(crate) fn request_session_save(state: &State) {
                 };
                 if should_save {
                     save_session_now(&state);
-                    // Layout/tab changes may have added or closed agent tabs
-                    // and may have shifted the active tab — refresh both
-                    // panels so the "active session" highlight and any
-                    // open/close changes show up.
+                    // Refresh both panels so active-session highlight and tab open/close show up.
                     refresh_workspace_sessions(&state);
                     refresh_recent_sessions_section(&state);
                 }
@@ -399,8 +340,7 @@ fn apply_sidebar_state_immediately(state: &State, sidebar_state: &layout_state::
         sidebar.set_visible(true);
         paned.set_position(width);
     } else {
-        // Apply restored sidebar visibility directly; using the animated toggle path during
-        // startup would create flicker and extra persistence churn while restore is suspended.
+        // Direct apply: animated toggle during startup would flicker and churn persistence.
         sidebar.set_visible(false);
         paned.set_position(0);
     }
@@ -411,19 +351,9 @@ fn apply_top_bar_state_immediately(state: &State, visible: bool) {
     sync_top_bar_visibility(state);
 }
 
-/// Apply the persisted RECENT SESSIONS height to the inner sidebar paned.
-///
-/// The paned's allocation isn't always ready at map time, so this function
-/// reschedules itself on a short timeout if `allocation().height() == 0`,
-/// up to ~1 second total before giving up.
-/// Restore both sidebar dividers from the persisted heights. With
-/// `resize_end_child(false)` on both paneds, RECENT and the bottom stack
-/// stay anchored to their stored sizes — dragging the outer divider only
-/// resizes COMMANDS, dragging the middle divider only resizes RECENT.
-///
-/// Stored values use GTK's `paned.alloc - paned.position` convention:
-///   - `bottom_stack_height` = outer's end-child slot (COMMANDS+RECENT area)
-///   - `recent_sessions_height` = middle's end-child slot (just RECENT)
+/// Restore both sidebar dividers from persisted heights. Reschedules until
+/// allocation is ready. Stored values use `paned.alloc - paned.position`:
+/// outer end = COMMANDS+RECENT, middle end = RECENT.
 fn apply_sidebar_paned_layout(
     outer: &gtk::Paned,
     middle: &gtk::Paned,
@@ -458,36 +388,26 @@ fn apply_sidebar_paned_layout(
         }
         return;
     }
-    // Claim both apply slots before touching paned positions so the notify
-    // handlers can save subsequent user drags.
+    // Claim apply slots before touching positions so notify handlers can save user drags.
     {
         let s = state.borrow();
         s.bottom_stack_apply_done.set(true);
         s.recent_sessions_apply_done.set(true);
     }
-    // Outer divider — pin the bottom stack to its stored total.
     if stored_bottom > 0 {
         let new_outer = (outer_height - stored_bottom).max(60);
         if outer.position() != new_outer {
             outer.set_position(new_outer);
         }
     }
-    // Middle divider — defer until GTK has reallocated middle from the new
-    // outer position. If we set middle.position here, middle.allocation() is
-    // still the pre-layout value (often 0 or tiny if middle was just made
-    // visible), so set_position clamps and RECENT lands far from its stored
-    // slot. apply_middle_position_when_ready retries on a short timeout
-    // until middle has been allocated, then computes the target from the
-    // fresh allocation (which matches the save-side formula exactly).
+    // Middle must wait for GTK to reallocate it from the new outer position;
+    // setting it now would clamp against a stale (often 0) allocation.
     if commands_visible && recent_visible && stored_recent > 0 {
         apply_middle_position_when_ready(middle.clone(), stored_recent, 0);
     }
 }
 
-/// Park `middle_paned`'s divider so RECENT ends up at exactly `stored_recent`
-/// pixels tall, retrying until middle has been allocated. Companion to
-/// `apply_sidebar_paned_layout` — runs in a deferred timeout so the outer
-/// paned's set_position has time to propagate into middle's allocation.
+/// Park middle so RECENT = `stored_recent` px tall, retrying until allocated.
 fn apply_middle_position_when_ready(middle: gtk::Paned, stored_recent: i32, attempt: u32) {
     let alloc = middle.allocation().height();
     if alloc <= 0 || alloc < stored_recent {
@@ -558,10 +478,6 @@ fn sidebar_is_visible(state: &AppState) -> bool {
         .unwrap_or(false)
 }
 
-// ---------------------------------------------------------------------------
-// Window construction
-// ---------------------------------------------------------------------------
-
 pub fn build_window(app: &adw::Application) {
     let display = gtk::gdk::Display::default().expect("display");
     let gnome_interface_settings = gnome_interface_settings();
@@ -583,7 +499,6 @@ pub fn build_window(app: &adw::Application) {
         eprintln!("limux: {warning}");
     }
 
-    // Load CSS
     let provider = gtk::CssProvider::new();
     let all_css = format!(
         "{}\n{}\n{}\n{}",
@@ -606,12 +521,11 @@ pub fn build_window(app: &adw::Application) {
         &config.borrow().appearance,
     );
 
-    // Register custom icons — look for icons dir relative to the executable
+    // Resolve icons dir relative to the executable.
     let icon_theme = gtk::IconTheme::for_display(&display);
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-    // Try several possible icon locations
     for path in [
         exe_dir
             .as_ref()
@@ -639,9 +553,7 @@ pub fn build_window(app: &adw::Application) {
         .build();
     apply_window_background_class(&window, background_opacity);
 
-    // On Wayland compositors with xdg-decoration support, the compositor
-    // already provides the window chrome, so keep Limux from rendering a
-    // duplicate header bar. X11 continues to use the in-app header.
+    // Wayland w/ xdg-decoration: compositor draws chrome; skip in-app header. X11 keeps it.
     let provides_decorations = display
         .clone()
         .downcast::<gdk4_wayland::WaylandDisplay>()
@@ -695,12 +607,8 @@ pub fn build_window(app: &adw::Application) {
         let drag_title = sidebar_title.clone();
         let drag = gtk::GestureClick::new();
         drag.set_button(1);
-        // Detect double-click manually using event timestamps. We can't rely
-        // on GestureClick's `n_press` because the first press immediately
-        // calls `toplevel.begin_move`, which grabs the pointer; that
-        // interrupts the gesture sequence, so the second press arrives as a
-        // fresh n_press=1. Tracking the previous press timestamp ourselves
-        // works even across that interruption.
+        // Manual double-click via timestamps: first press calls `begin_move` which
+        // grabs the pointer and resets GestureClick's `n_press` on the second press.
         let last_press_ms: Rc<Cell<Option<u32>>> = Rc::new(Cell::new(None));
         drag.connect_pressed(move |gesture, _n_press, x, y| {
             let now = gesture.current_event_time();
@@ -714,8 +622,7 @@ pub fn build_window(app: &adw::Application) {
                 } else {
                     window.maximize();
                 }
-                // Reset so a third click within the threshold doesn't pair
-                // with this one as another "double-click".
+                // Prevent a third click pairing with this one.
                 last_press_ms.set(None);
                 gesture.set_state(gtk::EventSequenceState::Claimed);
                 return;
@@ -730,8 +637,6 @@ pub fn build_window(app: &adw::Application) {
         sidebar_title.add_controller(drag);
     }
 
-    // Middle "COMMANDS" section. Mirrors the recent_sessions_section layout:
-    // sticky title + scrollable ListBox holding the command workspaces.
     let commands_list = gtk::ListBox::new();
     commands_list.set_selection_mode(gtk::SelectionMode::Single);
     commands_list.add_css_class("navigation-sidebar");
@@ -760,9 +665,6 @@ pub fn build_window(app: &adw::Application) {
         .build();
     commands_section.append(&commands_scroll);
 
-    // Sticky-bottom "RECENT SESSIONS" section. Holds a fixed title at the top
-    // and a ScrolledWindow below containing the row buttons. Populated by
-    // refresh_recent_sessions_section() from the sidecar dir watcher.
     let recent_sessions_section = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(0)
@@ -772,10 +674,6 @@ pub fn build_window(app: &adw::Application) {
     recent_sessions_section.add_css_class("limux-recent-section");
     recent_sessions_section.set_visible(false);
 
-    // Title row: "RECENT SESSIONS" label on the left, search entry on the
-    // right (`hexpand`s into the remaining space). Sharing one row keeps
-    // vertical real estate tight — the section is already inside a nested
-    // paned slot, so every saved row counts.
     let recent_sessions_title_row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(6)
@@ -802,15 +700,7 @@ pub fn build_window(app: &adw::Application) {
         .build();
     recent_sessions_rows.add_css_class("limux-recent-rows");
 
-    // Size the rows viewport to its content. `propagate_natural_height`
-    // makes the scroll request its content's natural height (not the full
-    // pane slot); `valign=Start` + `vexpand=false` keep it from stretching
-    // past that when the pane is taller than the rows need — extra space
-    // sits below the rows instead of being absorbed by the scroll. When
-    // the pane is shorter than the content, GTK clamps the allocation
-    // and the inner scrollbar takes over. The section pane itself stays
-    // user-controllable; the Paned divider position is never touched by
-    // refresh.
+    // Natural-height scroll: rows-sized viewport when pane is tall, internal scroll when short.
     let recent_sessions_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::Automatic)
@@ -821,16 +711,9 @@ pub fn build_window(app: &adw::Application) {
         .build();
     recent_sessions_section.append(&recent_sessions_scroll);
 
-    // Middle paned: COMMANDS (start) vs RECENT SESSIONS (end). Held inside
-    // the outer sidebar_paned's end child so the user can drag the divider
-    // between the two bottom sections.
     let middle_paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Vertical)
-        // `resize_end_child(false)` pins RECENT at its stored height when the
-        // outer divider is dragged or the middle paned otherwise reallocates
-        // — COMMANDS absorbs the difference instead. This is what the user
-        // wants when widening the workspaces area: only COMMANDS shrinks,
-        // RECENT stays put.
+        // `resize_end_child(false)`: RECENT pinned at stored height; COMMANDS absorbs deltas.
         .resize_start_child(true)
         .resize_end_child(false)
         .shrink_start_child(false)
@@ -839,16 +722,10 @@ pub fn build_window(app: &adw::Application) {
         .start_child(&commands_section)
         .end_child(&recent_sessions_section)
         .build();
-    // middle_paned stays mapped at all times — its two children manage their
-    // own visibility, and a GtkPaned with hidden children collapses to 0px
-    // gracefully (no phantom handle). This avoids a race where
-    // recent_sessions_section becomes visible while middle_paned is still
-    // hidden, which would effectively hide RECENT inside an invisible paned.
+    // middle_paned stays mapped — children manage their own visibility, avoiding
+    // a race where RECENT becomes visible inside a hidden paned.
 
-    // Outer paned: workspaces (start) vs the COMMANDS+RECENT stack (end).
-    // When both bottom sections are hidden, the workspaces list gets the
-    // full sidebar height. `resize_end_child(false)` pins the bottom stack
-    // at its stored height when the window resizes — workspaces absorbs.
+    // Outer paned: workspaces vs COMMANDS+RECENT. `resize_end_child(false)` pins bottom stack.
     let sidebar_paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Vertical)
         .resize_start_child(true)
@@ -940,10 +817,7 @@ pub fn build_window(app: &adw::Application) {
         sidebar_title.add_controller(right_click);
     }
 
-    // Recent Sessions search bar — type to filter the full on-disk pool.
-    // SearchEntry already debounces (`search-changed` fires ~150 ms after the
-    // last keystroke), so we can call refresh_recent_sessions_section
-    // synchronously without batching ourselves.
+    // SearchEntry debounces ~150 ms — refresh synchronously without batching.
     {
         let state_for_search = state.clone();
         recent_sessions_search.connect_search_changed(move |entry| {
@@ -1017,9 +891,7 @@ pub fn build_window(app: &adw::Application) {
         });
     }
 
-    // Persist the inner sidebar paned divider (workspaces / recent-sessions).
-    // Middle paned divider (between COMMANDS and RECENT SESSIONS). Stores the
-    // height of the recent section so it survives sidebar-width changes.
+    // Middle divider (COMMANDS / RECENT) — persist RECENT height.
     {
         let state_for_notify = state.clone();
         middle_paned.connect_position_notify(move |paned| {
@@ -1048,10 +920,7 @@ pub fn build_window(app: &adw::Application) {
         });
     }
 
-    // Outer paned divider (between workspaces and the COMMANDS+RECENT stack).
-    // Stores the bottom-stack total height — stable across window resize
-    // because the outer paned has resize_end_child(false), so this value only
-    // changes when the user actually drags the outer divider.
+    // Outer divider (workspaces / bottom stack) — stable across resize via resize_end_child(false).
     {
         let state_for_notify = state.clone();
         sidebar_paned.connect_position_notify(move |paned| {
@@ -1082,9 +951,7 @@ pub fn build_window(app: &adw::Application) {
         });
     }
 
-    // Re-apply the persisted divider positions whenever either section becomes
-    // mapped. Both map handlers funnel into the same function so they can't
-    // race over middle_paned's position.
+    // Re-apply divider positions on section map. Both handlers share one function to avoid races.
     {
         let outer = sidebar_paned.clone();
         let middle = middle_paned.clone();
@@ -1106,8 +973,7 @@ pub fn build_window(app: &adw::Application) {
     register_window_actions(&window, &state);
     install_key_capture(&window, &state);
 
-    // Any click anywhere in the window commits an active sidebar rename,
-    // UNLESS the click is inside the rename Entry itself.
+    // Click anywhere outside the rename Entry commits the active sidebar rename.
     {
         let sl = sidebar_list.clone();
         let cl = commands_list.clone();
@@ -1117,7 +983,6 @@ pub fn build_window(app: &adw::Application) {
         click_anywhere.connect_pressed(move |_, _, x, y| {
             let lists: &[&gtk::ListBox] = &[&sl, &cl];
             if let Some(entry) = find_active_rename_entry(lists) {
-                // Translate click coords from window to the entry's coordinate space
                 if let Some((ex, ey)) = win.translate_coordinates(&entry, x, y) {
                     let alloc = entry.allocation();
                     if ex >= 0.0
@@ -1125,7 +990,7 @@ pub fn build_window(app: &adw::Application) {
                         && ex <= alloc.width() as f64
                         && ey <= alloc.height() as f64
                     {
-                        return; // click is inside the entry
+                        return;
                     }
                 }
                 commit_any_active_rename(lists);
@@ -1169,7 +1034,6 @@ pub fn build_window(app: &adw::Application) {
         });
     }
 
-    // Save the full session on window close.
     {
         let state = state.clone();
         window.connect_close_request(move |_| {
@@ -1192,21 +1056,10 @@ pub fn build_window(app: &adw::Application) {
     window.present();
 }
 
-/// Wire the sidebar attention highlight + recent sessions list to native
-/// event sources:
-///   - `gio::FileMonitor` on `~/.config/limux-tabs/` → fires on every sidecar
-///     write (Stop hook, SessionStart, attention clear). Inotify-backed on
-///     Linux, so zero work when nothing changes.
-///   - Window `is-active` notifies → re-reconcile when limux gains/loses
-///     focus, since "active+focused workspace" silently clears attention.
-///   - Workspace switches (`switch_workspace`) → re-reconcile, so jumping to
-///     a highlighted workspace clears it instantly instead of waiting for a
-///     filesystem event.
+/// Wire sidebar attention + recent sessions to: inotify on `~/.config/limux-tabs/`,
+/// window is-active changes, and workspace switches.
 fn start_attention_watcher(state: &State, window: &adw::ApplicationWindow) {
-    // Initial render so the recent-sessions section and highlights show on
-    // startup without waiting for the first event. Populate the pool cache
-    // up front so both refresh functions read it instead of each calling
-    // recent_sessions() on their own.
+    // Initial render + prime the pool cache so both refresh functions share it.
     refresh_recent_sessions_pool(state);
     refresh_recent_sessions_section(state);
     refresh_workspace_sessions(state);
@@ -1217,8 +1070,7 @@ fn start_attention_watcher(state: &State, window: &adw::ApplicationWindow) {
         state.borrow_mut().recent_sessions_snapshot = snapshot;
     }
 
-    // Window focus changes → reconcile. (Active workspace highlights clear
-    // the moment limux gains focus.)
+    // Focus change → reconcile (active-workspace highlights clear on focus).
     {
         let state_weak = Rc::downgrade(state);
         window.connect_is_active_notify(move |w| {
@@ -1230,9 +1082,7 @@ fn start_attention_watcher(state: &State, window: &adw::ApplicationWindow) {
         });
     }
 
-    // Sidecar dir watcher. The hook scripts mkdir on first write but limux
-    // can start before any session ever exists, so make sure the dir is there
-    // before installing the monitor.
+    // Ensure dir exists before installing monitor — hooks create it lazily on first write.
     let Some(dir) = crate::limux_tab_sidecar::sidecar_dir_path() else {
         return;
     };
@@ -1265,9 +1115,6 @@ fn start_attention_watcher(state: &State, window: &adw::ApplicationWindow) {
     state.borrow_mut()._sidecar_monitor = Some(monitor);
 }
 
-/// Single entry point for "something on disk under `limux-tabs/` changed":
-/// reconcile attention highlights and rebuild the recent-sessions section if
-/// the sidecar set differs from the last snapshot.
 fn on_sidecar_dir_changed(state: &State, window: &adw::ApplicationWindow) {
     let attention = crate::limux_tab_sidecar::read_attention_entries();
     reconcile_attention_highlight(state, window, attention);
@@ -1276,62 +1123,39 @@ fn on_sidecar_dir_changed(state: &State, window: &adw::ApplicationWindow) {
     let changed = state.borrow().recent_sessions_snapshot != snapshot;
     if changed {
         state.borrow_mut().recent_sessions_snapshot = snapshot;
-        // Refresh the cached pool once; both refresh functions read from
-        // it. Without this, each would call recent_sessions() independently
-        // — and that's the function that tail-reads every transcript on
-        // disk to extract ai-title, so we'd pay that cost twice per event.
+        // Refresh pool once; both refresh functions share it (else double tail-read of transcripts).
         refresh_recent_sessions_pool(state);
         refresh_recent_sessions_section(state);
         refresh_workspace_sessions(state);
     }
 }
 
-/// Recompute `state.recent_sessions_pool` from the on-disk sidecar set. Call
-/// this only when `recent_sessions_snapshot` has actually changed — otherwise
-/// you pay the transcript-tail-read cost for nothing.
+/// Call only when `recent_sessions_snapshot` changed — tail-reads every transcript.
 fn refresh_recent_sessions_pool(state: &State) {
     let pool = crate::limux_tab_sidecar::recent_sessions(usize::MAX);
     state.borrow_mut().recent_sessions_pool = pool;
 }
 
-/// Re-run attention reconciliation against the current sidecar state. Called
-/// from `switch_workspace` so jumping to a highlighted workspace clears the
-/// blue immediately, instead of waiting for the next filesystem event.
+/// Called from `switch_workspace` so highlights clear without waiting for an fs event.
 fn reconcile_attention_now(state: &State) {
     let window = state.borrow().window.clone();
     let attention = crate::limux_tab_sidecar::read_attention_entries();
     reconcile_attention_highlight(state, &window, attention);
 }
 
-/// Rebuild the "Recent Sessions" sidebar section from the latest sidecar +
-/// transcript data. Called at startup and whenever the sidecar dir changes.
 fn refresh_recent_sessions_section(state: &State) {
-    /// Default cap (no search): 12 most recent. Past that, the inner
-    /// scrollbar takes over.
     const MAX_ROWS_DEFAULT: usize = 12;
-    /// Same cap in search mode — once we have 10 matches we stop scanning,
-    /// which also means we don't have to read the full transcript of every
-    /// session on disk for a hot keystroke.
+    /// Cap in search mode — bounds transcript reads per keystroke.
     const MAX_ROWS_SEARCH: usize = 10;
-    /// Per-transcript byte cap when building the prompt haystack. 2 MiB
-    /// covers virtually every claude/codex transcript; larger files get
-    /// their tail scanned (which is where the recent prompts live anyway).
+    /// Per-transcript byte cap for the prompt haystack. Larger files get their tail scanned.
     const TRANSCRIPT_SCAN_BYTES: usize = 2 * 1024 * 1024;
 
-    // Read the live search query. Empty means "default top-N by recency";
-    // non-empty switches to filter mode against the full on-disk pool.
     let query_raw: String = state.borrow().recent_sessions_query.borrow().clone();
     let query = query_raw.trim().to_lowercase();
     let is_searching = !query.is_empty();
 
-    // Start from the cached pool (the full deduped, transcript-filtered set
-    // from recent_sessions). Then augment with any live tabs whose session
-    // isn't yet in the pool — these are fresh agent sessions whose JSONL
-    // transcript hasn't been touched on disk yet, so recent_sessions
-    // filtered them out. Without this, fresh sessions wouldn't show up in
-    // the bottom panel until the first response, same bug the workspace
-    // expansion had. After merging we re-sort by last_activity and take
-    // the top MAX_ROWS.
+    // Augment cached pool with live tabs whose JSONL transcript hasn't been
+    // touched yet (else fresh sessions wouldn't appear until first response).
     let mut sessions: Vec<crate::limux_tab_sidecar::RecentSession> = {
         let s = state.borrow();
         s.recent_sessions_pool.clone()
@@ -1357,23 +1181,11 @@ fn refresh_recent_sessions_section(state: &State) {
     sessions.extend(live_extras);
     sessions.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
 
-    // Track whether there is anything at all on disk (or live). If the pool
-    // is truly empty AND we're not searching, we hide the section entirely
-    // — that preserves the pre-search behavior of not taking up sidebar
-    // real estate when no sessions exist yet. If the user is searching,
-    // we keep the section visible so they can see their own input even
-    // when no rows match.
     let has_any_session = !sessions.is_empty();
 
     if is_searching {
-        // Tokens are AND-combined: every whitespace-separated piece of the
-        // query must appear in the haystack. Cheap-match round first
-        // (title/cwd/description/session_id/tool) — covers most queries
-        // without any extra disk reads. Falls back to reading the full
-        // transcript only when the cheap fields don't already prove a
-        // match. Cache lowercased transcripts per path, invalidated by
-        // mtime, so successive keystrokes for the same session reuse the
-        // parsed body.
+        // AND-combined tokens. Cheap-field round first (title/cwd/desc/id/tool); falls back
+        // to a transcript haystack cached by path+mtime so repeat keystrokes don't re-parse.
         let tokens: Vec<String> = query.split_whitespace().map(|t| t.to_string()).collect();
         let cache = state.borrow().recent_sessions_search_cache.clone();
         let mut matched: Vec<crate::limux_tab_sidecar::RecentSession> =
@@ -1395,9 +1207,7 @@ fn refresh_recent_sessions_section(state: &State) {
                 matched.push(session);
                 continue;
             }
-            // Deep search: load the transcript prompt body (cached) and
-            // re-check the AND-token rule with the body appended to the
-            // cheap haystack.
+            // Deep search: load transcript body (cached) and re-check tokens.
             if session.transcript_path.is_empty() {
                 continue;
             }
@@ -1436,11 +1246,8 @@ fn refresh_recent_sessions_section(state: &State) {
         sessions.truncate(MAX_ROWS_DEFAULT);
     }
 
-    // Swap pool entries' tab_ids to live tab_ids sharing the same session_id
-    // when possible. See refresh_workspace_sessions for the rationale: a
-    // stale sidecar with a fresher mtime can win the recent_sessions dedupe
-    // and leave the pool entry pointing at a dead tab_id, which then breaks
-    // pane::tab_title resolution and routes clicks at the wrong workspace.
+    // Re-point pool entries to live tab_ids when a stale sidecar won the recent_sessions
+    // dedupe — else pane::tab_title fails and clicks route to the wrong workspace.
     {
         let s = state.borrow();
         let live_pairs: Vec<(String, String)> = s
@@ -1471,11 +1278,7 @@ fn refresh_recent_sessions_section(state: &State) {
         }
     }
 
-    // Pull the current agent-state set so we can tint each row's icon. One
-    // read; partition into "unread" (turn complete, blue pill) and "working"
-    // (prompt in flight, orange pill). We read AFTER reconcile has run (see
-    // on_sidecar_dir_changed), so the active+focused workspace's tabs have
-    // already been silently cleared and won't show as unread.
+    // Agent state for icon tints. Read AFTER reconcile so active+focused tabs are cleared.
     let (unread, working): (
         std::collections::HashSet<String>,
         std::collections::HashSet<String>,
@@ -1493,10 +1296,7 @@ fn refresh_recent_sessions_section(state: &State) {
         (unread, working)
     };
 
-    // Snapshot per-workspace info needed below (live-tab lookup, folder-path
-    // matching, accent color). We hold the borrow only long enough to clone
-    // these — actual widget mutations happen after the borrow is dropped
-    // (build_recent_session_row borrows state itself).
+    // Snapshot before widget mutations — build_recent_session_row borrows state itself.
     struct WsInfo {
         name: String,
         root: gtk::Widget,
@@ -1522,16 +1322,11 @@ fn refresh_recent_sessions_section(state: &State) {
         )
     };
 
-    // Clear existing row buttons. Title and ScrolledWindow scaffolding stay.
     while let Some(child) = rows.first_child() {
         rows.remove(&child);
     }
 
-    // Visibility: hide the section only when there are no sessions on disk
-    // at all AND no active search query. While searching, keep the section
-    // visible even with zero matches so the user can still see/clear their
-    // query — otherwise the search bar would vanish the moment they typed
-    // a non-matching character.
+    // Hide section only when nothing exists AND not searching (else search bar would vanish).
     if !has_any_session && !is_searching {
         section.set_visible(false);
         return;
@@ -1541,7 +1336,6 @@ fn refresh_recent_sessions_section(state: &State) {
         return;
     }
 
-    // tab_id -> workspace index, for O(1) live-tab ownership lookups below.
     let mut tab_owner: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     for (i, ws) in workspaces.iter().enumerate() {
@@ -1550,23 +1344,12 @@ fn refresh_recent_sessions_section(state: &State) {
         }
     }
 
-    // The single tab the user is currently looking at — the active tab inside
-    // the focused pane of the focused workspace. Used below to paint the
-    // "active" highlight on exactly one row in total across both panels.
+    // Active tab in focused pane of focused workspace — paints one "active" row across both panels.
     let active_tab: Option<String> = find_focused_pane(state)
         .and_then(|(_ws_id, pane_widget)| pane::active_tab_id_for_pane(&pane_widget));
 
-    // Rewrite each session's title to the live tab name and, in parallel,
-    // collect the workspace + tab colors so the row can render them as left-
-    // edge accent bars (no longer painted onto the title text — that stacked
-    // visually with the row's attention/working background tint and produced
-    // a "traffic-light" look). Workspace ownership still resolves the same
-    // way (live tab membership → folder_path matching session.cwd) because
-    // the outer accent stripe takes its color from the owning workspace; the
-    // workspace name itself is no longer shown in the title — the outer
-    // stripe color carries that signal. Tab name is the live ghostty tab
-    // title when available, otherwise the existing session.title (cwd
-    // basename or session_id[..8]).
+    // Rewrite titles to live tab labels; collect ws+tab colors for accent stripes
+    // (painting onto the title text used to stack with attention/working tints).
     let mut row_meta: Vec<(Option<String>, Option<String>, Option<String>)> =
         Vec::with_capacity(sessions.len());
     for session in &mut sessions {
@@ -1594,12 +1377,7 @@ fn refresh_recent_sessions_section(state: &State) {
         row_meta.push((ws_color, tab_color, ws_name));
     }
 
-    // Time-bucket delimiters between rows. Sessions arrive sorted desc by
-    // last_activity, so the buckets appear in fixed order: Today → This week
-    // → Older. We compute the bucket per row off `now - last_activity` (so
-    // edge cases right around midnight blend into the next bucket rather
-    // than vanishing); a header is inserted the first time each bucket
-    // appears in the list.
+    // Time-bucket delimiters (Today → 3 days → Older), based on now-last_activity.
     let now = std::time::SystemTime::now();
     let mut current_bucket: Option<&'static str> = None;
     for (session, (ws_color, tab_color, ws_name)) in
@@ -1630,9 +1408,6 @@ fn refresh_recent_sessions_section(state: &State) {
     section.set_visible(true);
 }
 
-/// Classify a session by how long ago it last had activity. Buckets are
-/// elapsed-time based (not calendar-aware) for simplicity; the boundaries are
-/// the natural reading of the labels users see.
 fn session_age_bucket(
     now: std::time::SystemTime,
     last_activity: std::time::SystemTime,
@@ -1651,9 +1426,6 @@ fn session_age_bucket(
     }
 }
 
-/// Human-friendly "X ago" relative age for the Recent Sessions row's
-/// right-edge meta column. Coarse-grained (single largest unit) so it stays
-/// short enough not to crowd the workspace label sitting above it.
 fn format_session_age(
     now: std::time::SystemTime,
     last_activity: std::time::SystemTime,
@@ -1682,33 +1454,9 @@ fn build_recent_delimiter(label: &str) -> gtk::Label {
     lbl
 }
 
-/// Populate each workspace's per-row session expansion with rows for every
-/// live agent tab in that workspace. Uses the global `recent_sessions` list
-/// as its source so ordering (max attention_at → min started_at → min
-/// transcript mtime → sidecar mtime, deduped by session_id) matches the
-/// bottom RECENT SESSIONS panel exactly. Then filtered to the workspace's
-/// live tab_ids and rendered with the live tab title as the row's first
-/// line.
-///
-/// Called from `on_sidecar_dir_changed` (sidecar created/modified) and from
-/// the idle-batched `request_session_save` flush (catches tab open/close
-/// since the FS watcher doesn't fire on tab close).
-///
-/// Also honors each Workspace's one-shot `restore_expanded` flag: when a
-/// restored workspace had the expander open at save time, this re-opens it
-/// once sessions have been populated (so we don't briefly flash an empty
-/// drawer at startup).
-/// Among the workspaces that already claim a tab_id (via `workspace_tab_ids`),
-/// pick the one whose folder_path (or live cwd) best matches `session_cwd`.
-/// Used to disambiguate stale layout state where the same tab_id ended up in
-/// more than one workspace's pane tree — without this, the session row would
-/// appear under every claimant and clicks would land on whichever workspace
-/// happened to come first in the list.
-///
-/// `claimants` carries `(workspace_idx, folder_path_canonical, cwd_canonical)`
-/// per claiming workspace. Empty → None. Single claimant → that one outright.
-/// Multiple → deepest ancestor match wins; tiebreak is "first claimant in the
-/// input order" so callers can pass workspaces in priority order.
+/// Disambiguate when a tab_id appears in multiple workspaces' pane trees:
+/// pick the claimant whose folder_path or cwd is the deepest ancestor of
+/// `session_cwd`. Empty → None; single → that one; tiebreak = first in input order.
 fn pick_best_live_owner(
     claimants: &[(usize, Option<String>, Option<String>)],
     session_cwd: &str,
@@ -1735,10 +1483,7 @@ fn pick_best_live_owner(
     }
 }
 
-/// Active tab of the focused pane of the focused workspace, but only when
-/// `snapshot_root` is that same workspace's root widget. Used by
-/// `refresh_workspace_sessions` to confine the "active session" highlight to
-/// the single tab the user is currently viewing.
+/// Active tab of focused pane, only when `snapshot_root` is the focused workspace's root.
 fn focused_workspace_active_tab(state: &State, snapshot_root: &gtk::Widget) -> Option<String> {
     let (_ws_id, pane_widget) = find_focused_pane(state)?;
     let focused_ws_root = state.borrow().active_workspace()?.root.clone();
@@ -1749,9 +1494,6 @@ fn focused_workspace_active_tab(state: &State, snapshot_root: &gtk::Widget) -> O
 }
 
 fn refresh_workspace_sessions(state: &State) {
-    // Mirror of the partition in refresh_recent_sessions_section: one read,
-    // split into "unread" (turn complete) and "working" (prompt in flight)
-    // so both panels show the same per-tab agent status.
     let (unread, working): (
         std::collections::HashSet<String>,
         std::collections::HashSet<String>,
@@ -1769,14 +1511,8 @@ fn refresh_workspace_sessions(state: &State) {
         (unread, working)
     };
 
-    // Read the cached pool. Provides session-level metadata (description =
-    // ai-title / last-prompt, and last_activity computed with sibling
-    // propagation by session_id) — indexed by session_id and looked up per
-    // live tab below. Note: we deliberately *don't* render the pool directly
-    // here. Iterating per-workspace live tabs instead means each row
-    // corresponds to exactly one live tab in exactly one workspace, so
-    // pane::tab_title always resolves against the right tab and there's no
-    // chance of stale tab_ids leaking in via the dedupe.
+    // Index pool by session_id; iterate per-workspace live tabs (not pool directly) so
+    // each row corresponds to exactly one live tab → pane::tab_title always resolves correctly.
     let pool_by_session_id: std::collections::HashMap<
         String,
         crate::limux_tab_sidecar::RecentSession,
@@ -1818,8 +1554,7 @@ fn refresh_workspace_sessions(state: &State) {
             snap.container.remove(&child);
         }
 
-        // Command workspaces don't show the agent-session expander — they're
-        // for pinned-command tabs, not Claude/Codex sessions.
+        // Command workspaces are for pinned-command tabs, not agent sessions.
         if snap.is_command {
             snap.expander.set_visible(false);
             if snap.expander.is_active() {
@@ -1829,18 +1564,8 @@ fn refresh_workspace_sessions(state: &State) {
             continue;
         }
 
-        // Build per-workspace rows directly from live tab_ids. For each tab
-        // that has a sidecar, materialize a RecentSession seeded with the
-        // pool entry for that session_id (so last_activity and description
-        // match the global panel's ordering / ai-title), then rewrite
-        // tab_id + title to reflect *this* live tab.
-        //
-        // Fallback: when the pool doesn't have the session (e.g. a freshly
-        // started agent whose transcript JSONL doesn't exist on disk yet —
-        // recent_sessions filters those out), build the row straight from
-        // the sidecar via `session_for_tab`. Without this fallback the row
-        // wouldn't appear until the agent's first Stop hook fired AND the
-        // transcript file existed.
+        // Per-workspace rows from live tab_ids; seed from pool by session_id, rewrite tab_id+title.
+        // Fallback to sidecar for fresh agents whose JSONL doesn't exist yet.
         let mut rows: Vec<crate::limux_tab_sidecar::RecentSession> = snap
             .live_tab_ids
             .iter()
@@ -1857,10 +1582,7 @@ fn refresh_workspace_sessions(state: &State) {
             .collect();
         rows.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
 
-        // Title: whatever the live ghostty tab label says — that captures
-        // both the user's manual renames (custom_name takes precedence on
-        // the label widget) and the agent / terminal auto-set titles. The
-        // ai-title / last-prompt stays on the description line below.
+        // Title from live ghostty tab label (captures manual renames + agent auto-titles).
         for row in &mut rows {
             if let Some(label) = pane::tab_title(&snap.root, &row.tab_id) {
                 let trimmed = label.trim();
@@ -1880,9 +1602,7 @@ fn refresh_workspace_sessions(state: &State) {
             continue;
         }
         let now = std::time::SystemTime::now();
-        // Only the tab in the focused pane of the focused workspace should
-        // light up; per-workspace expander is a candidate only when this
-        // snapshot is the active workspace.
+        // Only the tab in the focused pane of the focused workspace lights up.
         let active_tab: Option<String> = focused_workspace_active_tab(state, &snap.root);
         for row in rows {
             let is_unread = unread.contains(&row.tab_id);
@@ -1902,10 +1622,7 @@ fn refresh_workspace_sessions(state: &State) {
                 Some(&age),
                 is_active,
             );
-            // Mark the workspace-expander rows so their right edge can be
-            // styled separately — they have no workspace tag on the right,
-            // so we can give the age label more room by trimming the row's
-            // right padding to nudge it closer to the section's edge.
+            // Class lets the right edge style separately (no ws tag → tighter right padding).
             btn.add_css_class("limux-recent-row-in-expander");
             snap.container.append(&btn);
         }
@@ -1932,12 +1649,7 @@ fn build_recent_session_row(
         .spacing(8)
         .build();
 
-    // Stripes always render so every row in a section gets the same left
-    // gutter — icons and titles line up vertically whether or not the row
-    // carries an accent. `None` color → no inline CSS, transparent fill;
-    // visible only as reserved width. Recent Sessions reserves both slots
-    // (ws outer + tab inner); the per-workspace expander reserves only the
-    // outer slot (ws is implicit by nesting, so tab goes there).
+    // Stripes always render so titles align across a section. `None` = reserved width only.
     let stripes = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(5)
@@ -1988,10 +1700,6 @@ fn build_recent_session_row(
 
     row.append(&labels);
 
-    // Right-edge meta column: owning workspace on top, "X ago" relative age
-    // below (Recent Sessions panel only — per-workspace expander passes
-    // None for both since the context is implicit). Small + dim so it
-    // reads as a secondary signal next to the prominent tab title.
     if workspace_name.is_some() || age_text.is_some() {
         let meta = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -2048,30 +1756,14 @@ fn build_recent_session_row(
     button
 }
 
-/// Open or focus the recent-sessions row for `tab_id`.
-///
-/// Three branches:
-///   1. Tab is still live in some workspace → switch to that workspace and
-///      focus the tab.
-///   2. Tab is gone, but a workspace exists whose `folder_path` (or current
-///      cwd) matches the session's recorded cwd → switch to it and spawn a
-///      new resume tab there.
-///   3. Tab is gone and no matching workspace exists → create a new workspace
-///      anchored at the session's cwd, then spawn the resume tab.
-///
-/// In branches 2 and 3 the resume command is `claude --resume <id>` or
-/// `codex resume <id>`, depending on the sidecar's `tool` field.
+/// Three branches: 1) live tab → switch+focus; 2) dead tab, matching workspace exists → spawn
+/// resume there; 3) no match → create workspace at session cwd then spawn resume.
 fn navigate_to_tab(state: &State, tab_id: &str) {
-    // Treat the click as the user acknowledging the unread/attention signal
-    // for this specific tab — reconcile no longer auto-clears, so this is
-    // what drops the blue tint from same-workspace turn-complete events.
+    // Click acknowledges the attention signal for this tab — reconcile no longer auto-clears.
     crate::limux_tab_sidecar::clear_attention(tab_id);
 
-    // Branch 1: live tab. If more than one workspace's pane tree claims this
-    // tab_id (stale layout state), pick the one whose folder_path / cwd best
-    // matches the session's recorded cwd — same disambiguation
-    // `refresh_workspace_sessions` uses, so the chevron drawer and the click
-    // resolve consistently.
+    // Branch 1. On multi-claimant (stale layout), pick by deepest folder/cwd match —
+    // same disambiguation refresh_workspace_sessions uses so chevron and click agree.
     let live_idx = {
         let s = state.borrow();
         let claimants: Vec<(usize, Option<String>, Option<String>)> = s
@@ -2109,9 +1801,7 @@ fn navigate_to_tab(state: &State, tab_id: &str) {
         if let Some(root) = root {
             pane::focus_tab_in_workspace(&root, tab_id);
         }
-        // Repaint the "active session" highlight on the next idle so the
-        // keyboard focus deferred from `activate_tab` has time to land on
-        // the new pane (find_focused_pane reads the GTK focus chain).
+        // Defer to idle so activate_tab's focus has landed (find_focused_pane reads the focus chain).
         let state_for_refresh = state.clone();
         glib::idle_add_local_once(move || {
             refresh_workspace_sessions(&state_for_refresh);
@@ -2120,18 +1810,13 @@ fn navigate_to_tab(state: &State, tab_id: &str) {
         return;
     }
 
-    // Tab is gone — try to resume the session in (a possibly new) workspace.
     let Some(plan) = crate::limux_tab_sidecar::resume_plan_for(tab_id) else {
-        // Sidecar gone, transcript deleted, or unknown tool — nothing to do.
         return;
     };
 
     let normalized_session_cwd = canonicalize_or_self(&plan.cwd);
     let matched_idx = {
-        // Pick the *deepest* workspace whose folder_path (or current cwd) is
-        // an ancestor of — or equal to — the session's cwd. So if both
-        // /project and /project/e2e are open as workspaces and the session
-        // lives at /project/e2e/foo, the e2e workspace wins.
+        // Deepest folder_path/cwd that is an ancestor of (or equal to) session.cwd.
         let s = state.borrow();
         let mut best: Option<(usize, usize)> = None;
         for (idx, ws) in s.workspaces.iter().enumerate() {
@@ -2151,7 +1836,6 @@ fn navigate_to_tab(state: &State, tab_id: &str) {
     };
 
     let workspace_id = if let Some(idx) = matched_idx {
-        // Branch 2: matching workspace exists.
         activate_workspace_shortcut(state, idx);
         state
             .borrow()
@@ -2159,7 +1843,6 @@ fn navigate_to_tab(state: &State, tab_id: &str) {
             .get(idx)
             .map(|ws| ws.id.clone())
     } else {
-        // Branch 3: create a new workspace at the session's cwd.
         let name = std::path::Path::new(&plan.cwd)
             .file_name()
             .and_then(|s| s.to_str())
@@ -2178,9 +1861,7 @@ fn navigate_to_tab(state: &State, tab_id: &str) {
     }
 }
 
-/// Best-effort canonicalization. Falls back to the input string if the path
-/// can't be resolved (e.g. the directory was deleted) so we still get useful
-/// equality with another non-canonical reference.
+/// Falls back to the input on failure so equality with another non-canonical ref still works.
 fn canonicalize_or_self(p: &str) -> String {
     std::fs::canonicalize(p)
         .ok()
@@ -2188,11 +1869,7 @@ fn canonicalize_or_self(p: &str) -> String {
         .unwrap_or_else(|| p.to_string())
 }
 
-/// True when `descendant` is `ancestor` itself or a path beneath it. Operates
-/// on canonicalized strings — no trailing-slash normalization needed beyond
-/// stripping a trailing `/` on the ancestor before comparison. Importantly,
-/// "/project/e2e-other" does NOT match "/project/e2e" because the test inserts
-/// a `/` between the two.
+/// True when `descendant == ancestor` or lives beneath it. "/foo-bar" does NOT match "/foo".
 fn path_is_ancestor_or_equal(ancestor: &str, descendant: &str) -> bool {
     let a = ancestor.trim_end_matches('/');
     if a == descendant.trim_end_matches('/') {
@@ -2209,10 +1886,6 @@ fn reconcile_attention_highlight(
 ) {
     use std::collections::HashMap;
 
-    // tab_id -> (attention, working). One entry per sidecar that has either
-    // attention=true or state=="working" — read_attention_entries already
-    // filtered out idle sidecars. We no longer need the tool — the whole
-    // workspace row gets the tint, agnostic of which agent flagged it.
     let mut by_tab: HashMap<String, (bool, bool)> = HashMap::with_capacity(attention.len());
     for entry in attention {
         let working = entry.state.as_deref() == Some("working");
@@ -2223,13 +1896,8 @@ fn reconcile_attention_highlight(
     let s = state.borrow();
     let active_idx = s.active_idx;
 
-    // Tabs the user is currently *looking at* — the active tab in each pane
-    // of the currently-active workspace, when the window has focus. A Stop
-    // event for one of these is auto-acknowledged: the user already saw the
-    // output, no point showing an unread tint. Pending attention on tabs the
-    // user isn't viewing (background tabs in the same workspace, other
-    // workspaces, or any tab while the window is unfocused) survives until
-    // explicit acknowledgement via `switch_workspace` or `navigate_to_tab`.
+    // Tabs the user is looking at right now (active tab per pane, window focused) get
+    // their attention auto-cleared on Stop. Background/unfocused tabs survive until ack.
     let mut to_clear: Vec<String> = Vec::new();
     let viewed: std::collections::HashSet<String> = if window_focused
         && active_idx < s.workspaces.len()
@@ -2250,7 +1918,6 @@ fn reconcile_attention_highlight(
                 continue;
             };
             if *attention && viewed.contains(tab_id) {
-                // User is on this tab right now — drop the flag silently.
                 to_clear.push(tab_id.clone());
                 continue;
             }
@@ -2266,10 +1933,6 @@ fn reconcile_attention_highlight(
         crate::limux_tab_sidecar::clear_attention(&tab_id);
     }
 }
-
-// ---------------------------------------------------------------------------
-// Actions
-// ---------------------------------------------------------------------------
 
 fn register_window_actions(window: &adw::ApplicationWindow, state: &State) {
     let action_defs: Vec<(&'static str, ShortcutCommand)> = {
@@ -2326,7 +1989,6 @@ fn register_app_actions(app: &adw::Application, state: &State) {
     }
 }
 
-/// Intercept keyboard shortcuts in the CAPTURE phase for window-level bindings.
 fn install_key_capture(window: &adw::ApplicationWindow, state: &State) {
     let key_controller = gtk::EventControllerKey::new();
     key_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -2794,12 +2456,6 @@ fn activate_last_workspace_shortcut(state: &State) {
     activate_workspace_shortcut(state, last_idx);
 }
 
-// ---------------------------------------------------------------------------
-// Sidebar row
-// ---------------------------------------------------------------------------
-
-/// Widgets that the workspace row construction yields back to the caller.
-/// Returned as a struct rather than a 12-tuple to keep call sites readable.
 struct SidebarRowWidgets {
     row: gtk::ListBoxRow,
     name_label: gtk::Label,
@@ -2810,14 +2466,8 @@ struct SidebarRowWidgets {
     notify_dot: gtk::Label,
     notify_label: gtk::Label,
     path_label: gtk::Label,
-    /// Chevron toggle on the left of the row. Hidden by default; shown when
-    /// `refresh_workspace_sessions` finds at least one live agent tab in this
-    /// workspace.
     expander_button: gtk::ToggleButton,
-    /// Animated collapse/expand container for the per-workspace session list.
     sessions_revealer: gtk::Revealer,
-    /// Vertical box inside `sessions_revealer`. Cleared and repopulated by
-    /// `refresh_workspace_sessions` with one row per live agent tab.
     sessions_box: gtk::Box,
 }
 
@@ -2877,11 +2527,9 @@ fn build_sidebar_row(name: &str, folder_path: Option<&str>) -> SidebarRowWidgets
     idea_button.set_halign(gtk::Align::End);
     idea_button.set_tooltip_text(Some("Open this workspace's folder in IntelliJ IDEA"));
 
-    // Power toggle — swaps in for the Claude/Codex pair when any tab in this
-    // workspace has a saved pin_command. Click ON ⇒ Run on every pinned-cmd
-    // tab; click OFF ⇒ interrupt the foreground process in each one.
+    // Swaps in for Claude/Codex when any tab has pin_command. ON⇒run all; OFF⇒SIGINT all.
     let power_button = gtk::ToggleButton::builder().build();
-    power_button.set_child(Some(&gtk::Label::new(Some("\u{23FB}")))); // ⏻ POWER
+    power_button.set_child(Some(&gtk::Label::new(Some("\u{23FB}"))));
     power_button.add_css_class("flat");
     power_button.add_css_class("limux-ws-power-btn");
     power_button.set_focus_on_click(false);
@@ -2934,7 +2582,6 @@ fn build_sidebar_row(name: &str, folder_path: Option<&str>) -> SidebarRowWidgets
         .child(&sessions_box)
         .build();
 
-    // Toggle the revealer + swap the chevron icon when the expander is clicked.
     {
         let revealer = sessions_revealer.clone();
         expander_button.connect_toggled(move |btn| {
@@ -2977,7 +2624,6 @@ fn build_sidebar_row(name: &str, folder_path: Option<&str>) -> SidebarRowWidgets
     }
 }
 
-/// Abbreviate a path by replacing the home directory with ~.
 fn abbreviate_path(path: &str) -> String {
     if let Some(home) = dirs::home_dir() {
         let home_str = home.to_string_lossy();
@@ -2987,10 +2633,6 @@ fn abbreviate_path(path: &str) -> String {
     }
     path.to_string()
 }
-
-// ---------------------------------------------------------------------------
-// Workspace management
-// ---------------------------------------------------------------------------
 
 fn favorites_prefix_len(flags: &[bool]) -> usize {
     flags.iter().take_while(|is_favorite| **is_favorite).count()
@@ -3150,8 +2792,6 @@ fn show_workspace_color_picker(state: &State, workspace_id: &str, row: &gtk::Lis
     popover.set_parent(row);
     popover.set_position(gtk::PositionType::Right);
 
-    // 16-color preset grid (4 wide × 4 tall) of small squares, each tinted with
-    // its color. Hovering shows the color name as a tooltip.
     let grid = gtk::Grid::new();
     grid.set_row_spacing(4);
     grid.set_column_spacing(4);
@@ -3216,11 +2856,7 @@ fn is_command_workspace(workspace: &Workspace) -> bool {
     pane::workspace_has_pinned_command(&workspace.root)
 }
 
-/// Rebuild the two sidebar ListBoxes from `state.workspaces`. Regular
-/// workspaces go into `sidebar_list`; command workspaces (any tab with a
-/// `pin_command`) go into `commands_list`. The COMMANDS section is hidden
-/// when no command workspaces exist; the middle paned hides when both
-/// COMMANDS and RECENT SESSIONS are hidden.
+/// Regular workspaces → sidebar_list; command workspaces → commands_list.
 fn sync_sidebar_row_order(state: &mut AppState) {
     let mut row = state.sidebar_list.first_child();
     while let Some(child) = row {
@@ -3246,9 +2882,7 @@ fn sync_sidebar_row_order(state: &mut AppState) {
     state.commands_section.set_visible(has_commands);
 }
 
-/// Find the workspace index whose sidebar_row matches the given row, across
-/// both ListBoxes. Used by selection handlers since the per-list `row.index()`
-/// no longer maps directly to `state.workspaces` after the split.
+/// Per-list `row.index()` no longer maps to `state.workspaces` after the split.
 fn workspace_idx_for_row(state: &AppState, row: &gtk::ListBoxRow) -> Option<usize> {
     state
         .workspaces
@@ -3256,11 +2890,8 @@ fn workspace_idx_for_row(state: &AppState, row: &gtk::ListBoxRow) -> Option<usiz
         .position(|w| w.sidebar_row == *row)
 }
 
-/// Programmatic counterpart to user-driven selection. Selects the active
-/// workspace's row on the right ListBox and clears any selection on the other
-/// list, so there's never a stale highlight visible on both sides. Drops the
-/// state borrow before calling `select_row` so the signal handler (which also
-/// borrows state) can reenter safely.
+/// Selects active workspace row on its list and clears the other. Drops borrow first
+/// so the selection signal handler can reenter.
 fn select_active_workspace_row(state: &State) {
     let (target_list, other_list, row_to_select) = {
         let s = state.borrow();
@@ -3279,10 +2910,7 @@ fn select_active_workspace_row(state: &State) {
 }
 
 fn set_workspace_favorite_visual(workspace: &Workspace) {
-    // The visible cue for favorited workspaces is now the row order (favorites
-    // sort to the top via sync_sidebar_row_order). We also flip a CSS class on
-    // the name label so the user can opt into a custom highlight via stylesheet
-    // if they want — leaving it on by default is harmless.
+    // Visible cue is row order via sync_sidebar_row_order; CSS class is an opt-in hook.
     if workspace.favorite {
         workspace.name_label.add_css_class("limux-ws-name-favorite");
     } else {
@@ -3292,18 +2920,12 @@ fn set_workspace_favorite_visual(workspace: &Workspace) {
     }
 }
 
-/// Apply (or clear) the workspace's custom-color CSS to its sidebar row.
-/// A 4px solid left border is shown using the per-row inline `CssProvider`.
-#[allow(deprecated)] // gtk::Widget::style_context is the only stable per-widget provider hook in GTK4
+#[allow(deprecated)] // gtk::Widget::style_context: only stable per-widget provider hook in GTK4
 fn apply_workspace_color_visual(workspace: &Workspace) {
     apply_workspace_color_to_row(&workspace.sidebar_row, workspace.custom_color.as_deref());
 }
 
-/// Build a 2px-wide vertical stripe widget tinted to `color`, or an invisible
-/// placeholder (same width, no fill) when `color` is `None`. Vexpand so it
-/// fills the row's content height; the row's padding keeps it clear of the
-/// button's rounded corners, so the stripe renders as a clean rectangle.
-#[allow(deprecated)] // gtk::Widget::style_context is the only stable per-widget provider hook in GTK4
+#[allow(deprecated)] // gtk::Widget::style_context: only stable per-widget provider hook in GTK4
 fn build_recent_row_stripe(color: Option<&str>) -> gtk::Box {
     let stripe = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -3322,7 +2944,7 @@ fn build_recent_row_stripe(color: Option<&str>) -> gtk::Box {
     stripe
 }
 
-#[allow(deprecated)] // gtk::Widget::style_context is the only stable per-widget provider hook in GTK4
+#[allow(deprecated)] // gtk::Widget::style_context: only stable per-widget provider hook in GTK4
 fn apply_workspace_color_to_row(row: &gtk::ListBoxRow, color: Option<&str>) {
     if let Some(color) = color {
         row.add_css_class("limux-ws-row-colored");
@@ -3336,8 +2958,6 @@ fn apply_workspace_color_to_row(row: &gtk::ListBoxRow, color: Option<&str>) {
     }
 }
 
-/// Set or clear the custom color for a workspace, refresh the visual, and
-/// persist the change to session.json.
 fn set_workspace_color(state: &State, workspace_id: &str, color: Option<String>) {
     let row_and_color = {
         let mut s = state.borrow_mut();
@@ -3353,7 +2973,6 @@ fn set_workspace_color(state: &State, workspace_id: &str, color: Option<String>)
     request_session_save(state);
 }
 
-/// Find an active rename Entry in either sidebar list (if any).
 fn find_active_rename_entry(lists: &[&gtk::ListBox]) -> Option<gtk::Entry> {
     fn find_entry(widget: &gtk::Widget) -> Option<gtk::Entry> {
         if let Some(entry) = widget.downcast_ref::<gtk::Entry>() {
@@ -3380,7 +2999,6 @@ fn find_active_rename_entry(lists: &[&gtk::ListBox]) -> Option<gtk::Entry> {
     None
 }
 
-/// Find any active rename Entry in either sidebar list and trigger its activate signal to commit.
 fn commit_any_active_rename(lists: &[&gtk::ListBox]) {
     if let Some(entry) = find_active_rename_entry(lists) {
         entry.emit_activate();
@@ -3404,7 +3022,6 @@ fn begin_workspace_inline_rename(state: &State, workspace_id: &str) {
         return;
     };
 
-    // Avoid stacking multiple rename entries if the user right-clicks repeatedly.
     let mut child = parent.first_child();
     while let Some(widget) = child {
         if widget.is::<gtk::Entry>() {
@@ -3516,7 +3133,6 @@ fn reorder_workspace_by_id(
             return false;
         };
 
-        // Insert after the target when dropping on the bottom half
         let raw_insert_idx = if drop_below {
             target_idx_after_removal + 1
         } else {
@@ -3593,10 +3209,7 @@ fn toggle_workspace_favorite(state: &State, workspace_id: &str) {
     request_session_save(state);
 }
 
-/// Vertical drop zone within a workspace row. The middle 50% triggers a merge;
-/// the top and bottom quarters reorder. We keep the reorder zones small so
-/// the merge gesture is the easy one to hit — reordering is also reachable
-/// via the row's right-click menu and drag-end position is forgiving.
+/// Middle 50% = merge; top/bottom 25% = reorder. Reorder is also in the right-click menu.
 #[derive(Debug, PartialEq, Eq)]
 enum DropZone {
     Above,
@@ -3618,14 +3231,8 @@ fn drop_zone_for_y(y: f64, h: f64) -> DropZone {
     }
 }
 
-/// Move every tab from the source workspace into the target's focused leaf
-/// pane, then close the source. Tab IDs and per-tab state (pin_command,
-/// custom_color, terminal handles) are preserved by `move_tab_to_pane`, so
-/// sidecar lookups, attention badges and the recent-sessions list keep
-/// working — only the owning workspace changes.
-///
-/// Returns `true` to acknowledge the drop. `close_workspace_by_id` handles
-/// shifting `active_idx`, dropping the sidebar row, and saving the session.
+/// Reparents all source tabs into target's focused leaf, then closes source.
+/// `move_tab_to_pane` preserves tab_id + per-tab state so sidecars/attention keep working.
 fn merge_workspaces(state: &State, source_id: &str, target_id: &str) -> bool {
     if source_id == target_id {
         return false;
@@ -3644,9 +3251,7 @@ fn merge_workspaces(state: &State, source_id: &str, target_id: &str) -> bool {
 
     let target_pane = find_leaf_pane(&target_root, gtk::Orientation::Horizontal, true);
 
-    // Snapshot the source's (pane_id, tab_id) pairs *before* moving anything.
-    // move_tab_to_pane reparents the tab widget out of the source pane, so
-    // re-walking the source mid-iteration would skip entries.
+    // Snapshot before moving: move_tab_to_pane reparents, so re-walking mid-iteration skips entries.
     let movements = pane::workspace_tab_locations(&source_root);
 
     for (pane_id, tab_id) in movements {
@@ -3656,12 +3261,9 @@ fn merge_workspaces(state: &State, source_id: &str, target_id: &str) -> bool {
         let _ = pane::move_tab_to_pane(&source_pane, &tab_id, &target_pane);
     }
 
-    // Recompute the target's per-row sidebar buttons (pinned-command toggle
-    // visibility) since we may have brought pinned tabs in.
+    // Pinned-command tabs may have moved over — refresh power-toggle visibility.
     refresh_workspace_sidebar_controls(state, target_id);
 
-    // Close the (now-empty) source workspace. This handles active_idx fixup,
-    // sidebar row removal, and queues a session save internally.
     close_workspace_by_id(state, source_id);
 
     true
@@ -3893,9 +3495,6 @@ fn install_workspace_row_interactions(
             let dragged_workspace = state.borrow().workspace_dragging.clone();
             match dragged_workspace {
                 Some(ref dragged_workspace_id) if dragged_workspace_id != &target_workspace_id => {
-                    // Three zones: top quarter = reorder above, bottom quarter
-                    // = reorder below, middle 50% = merge (drop tabs into the
-                    // target workspace and close the source).
                     match drop_zone_for_y(y, h) {
                         DropZone::Above => r.add_css_class("limux-drop-above"),
                         DropZone::Merge => r.add_css_class("limux-drop-merge"),
@@ -4035,12 +3634,7 @@ fn install_workspace_row_interactions(
 }
 
 fn run_pinned_commands_in_workspace(state: &State, workspace_id: &str) {
-    // Run is the "first time after restart" path — terminals in non-active
-    // workspaces have not realized their GLArea yet, so their ghostty surface
-    // is None and `run_shell_command` would silently no-op. Switch to the
-    // workspace first so GTK realizes the GLAreas (which spawns the ghostty
-    // surface in the realize callback), then defer the actual command fan-out
-    // to the next idle tick to give realization time to complete.
+    // Switch first so GLAreas realize and ghostty surfaces spawn; defer the fan-out so realization completes.
     let target_idx = {
         let s = state.borrow();
         s.workspaces.iter().position(|w| w.id == workspace_id)
@@ -4049,7 +3643,6 @@ fn run_pinned_commands_in_workspace(state: &State, workspace_id: &str) {
     let active_idx = state.borrow().active_idx;
 
     if target_idx == active_idx {
-        // Already active — surfaces are live, run immediately.
         if let Some(root) = workspace_root(state, workspace_id) {
             pane::set_pinned_commands_active(&root, true);
         }
@@ -4057,9 +3650,7 @@ fn run_pinned_commands_in_workspace(state: &State, workspace_id: &str) {
     }
 
     switch_workspace(state, target_idx);
-    // switch_workspace changes active_idx and the stack's visible child, but
-    // does not touch the sidebar ListBox selection — sync it so the
-    // highlighted row matches the workspace we just switched to.
+    // switch_workspace doesn't touch the ListBox selection.
     select_active_workspace_row(state);
 
     let state_clone = state.clone();
@@ -4087,12 +3678,8 @@ fn workspace_root(state: &State, workspace_id: &str) -> Option<gtk::Widget> {
         .map(|w| w.root.clone())
 }
 
-/// Show the power toggle and hide the Claude/Codex icons when the workspace
-/// has at least one tab with a saved pin_command. Called whenever pin_command
-/// state changes (pin/unpin/edit) and once per workspace at restore time.
+/// Power toggle vs Claude/Codex/IDEA icons based on pin_command tabs.
 pub(crate) fn refresh_workspace_sidebar_controls(state: &State, workspace_id: &str) {
-    // Track the previous section assignment so we only reorder rows when the
-    // workspace actually moves between the Regular and Commands sections.
     let needs_reorder = {
         let s = state.borrow();
         let Some(workspace) = s.workspaces.iter().find(|w| w.id == workspace_id) else {
@@ -4104,22 +3691,18 @@ pub(crate) fn refresh_workspace_sidebar_controls(state: &State, workspace_id: &s
         workspace.idea_button.set_visible(!has_pinned);
         workspace.power_button.set_visible(has_pinned);
         if !has_pinned && workspace.power_button.is_active() {
-            // Workspace lost its last pin_command — no commands to control any
-            // more. Reset the toggle so re-pinning starts in the OFF position.
+            // Lost last pin — reset toggle so re-pinning starts OFF.
             workspace.power_button.set_active(false);
         }
         if has_pinned {
-            // Command workspaces don't participate in the per-workspace agent
-            // session expander — hide the chevron and collapse the drawer.
+            // Command workspaces don't show the agent-session expander.
             workspace.expander_button.set_visible(false);
             if workspace.expander_button.is_active() {
                 workspace.expander_button.set_active(false);
             }
             workspace.sessions_revealer.set_reveal_child(false);
         }
-        // Detect whether the row currently lives in the list it should belong
-        // to. If not, the workspace just transitioned across the divider —
-        // re-route it via sync_sidebar_row_order.
+        // Re-route if the workspace transitioned across the regular/commands divider.
         let row = &workspace.sidebar_row;
         let in_commands_list = row
             .parent()
@@ -4137,12 +3720,7 @@ pub(crate) fn refresh_workspace_sidebar_controls(state: &State, workspace_id: &s
     }
 }
 
-/// Open the workspace's folder in IntelliJ IDEA. Resolves the folder by
-/// preferring `folder_path` (the path the workspace was opened with), then the
-/// live `cwd` (last OSC 7 from any terminal). Tries `idea` on PATH first; if
-/// it is not installed as a launcher, falls back to the highest-versioned
-/// `~/dev/tools/idea-IU-*/bin/idea` (the manual install layout used on this
-/// machine). Errors surface via `show_runtime_error`.
+/// Tries `idea` on PATH; falls back to the newest `~/dev/tools/idea-IU-*/bin/idea`.
 fn open_workspace_in_idea(state: &State, workspace_id: &str) {
     let folder = {
         let s = state.borrow();
@@ -4162,9 +3740,7 @@ fn open_workspace_in_idea(state: &State, workspace_id: &str) {
     }
     match primary.spawn() {
         Ok(_) => return,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            // `idea` not on PATH — fall through to the manual-install lookup.
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
             let detail = match folder.as_ref() {
                 Some(p) => format!("Failed to launch `idea {p}`: {err}"),
@@ -4197,9 +3773,7 @@ fn open_workspace_in_idea(state: &State, workspace_id: &str) {
     }
 }
 
-/// Locate `idea` under `~/dev/tools/idea-IU-*/bin/idea`. Returns the
-/// lexicographically-greatest match (which, for JetBrains' versioned dir
-/// names like `idea-IU-261.22158.277`, picks the newest install).
+/// Lex-greatest match under `~/dev/tools/idea-IU-*` (newest version).
 fn find_idea_in_dev_tools() -> Option<std::path::PathBuf> {
     let home = std::env::var_os("HOME")?;
     let tools_dir = std::path::Path::new(&home).join("dev/tools");
@@ -4221,8 +3795,6 @@ fn find_idea_in_dev_tools() -> Option<std::path::PathBuf> {
     best.map(|(_, p)| p)
 }
 
-/// Activate the given workspace and add a new terminal tab in its focused pane
-/// that runs the given shell command (e.g. `claude` or `codex`).
 fn spawn_command_in_workspace(state: &State, workspace_id: &str, command: &str) {
     let idx = state
         .borrow()
@@ -4240,7 +3812,7 @@ fn spawn_command_in_workspace(state: &State, workspace_id: &str, command: &str) 
 
 #[allow(deprecated)]
 fn add_workspace(state: &State, _working_directory: Option<&str>) {
-    // Open a folder chooser dialog (using FileChooserDialog to avoid portal crashes)
+    // FileChooserDialog (not portal) to avoid crashes.
     let window: Option<gtk::Window> = {
         let s = state.borrow();
         s.stack
@@ -4259,7 +3831,6 @@ fn add_workspace(state: &State, _working_directory: Option<&str>) {
     );
     dialog.set_modal(true);
 
-    // Start in the home directory
     if let Some(home) = dirs::home_dir() {
         let home_file = gtk::gio::File::for_path(&home);
         let _ = dialog.set_current_folder(Some(&home_file));
@@ -4644,7 +4215,6 @@ fn add_workspace_from_state(state: &State, workspace: &WorkspaceState) {
     select_active_workspace_row(state);
 }
 
-/// Create a PaneWidget wired up with callbacks for a specific workspace.
 pub(crate) fn create_pane_for_workspace(
     state: &State,
     shortcuts: &Rc<ResolvedShortcutConfig>,
@@ -4691,7 +4261,7 @@ pub(crate) fn create_pane_for_workspace(
             remove_pane_internal(&state_for_close, &ws_id_close, pane_widget, true);
         }),
         on_bell: Box::new(move || {
-            // Defer to avoid RefCell borrow conflicts — bell can fire during state mutation
+            // Defer to avoid RefCell conflicts (bell can fire during mutation).
             let state = state_for_bell.clone();
             let ws_id = ws_id_bell.clone();
             glib::idle_add_local_once(move || {
@@ -4736,9 +4306,7 @@ pub(crate) fn create_pane_for_workspace(
         }),
         on_empty: Box::new(move |pane_widget, reason| {
             let persist = matches!(reason, pane::PaneEmptyReason::ClosedLastTab);
-            // Closing the last tab of the only pane in a workspace would
-            // otherwise destroy the workspace. Keep it alive by spawning a
-            // fresh default terminal tab instead.
+            // Spawn a fresh tab instead of destroying the workspace when its last tab closes.
             if matches!(reason, pane::PaneEmptyReason::ClosedLastTab) {
                 let is_single_pane = state_for_empty
                     .borrow()
@@ -4852,8 +4420,6 @@ fn close_workspace_by_id_internal(
 
     drop(s);
 
-    // Removing a workspace may have emptied the COMMANDS section. Rebuild
-    // both lists so the section visibility reflects the new state.
     {
         let mut s = state.borrow_mut();
         sync_sidebar_row_order(&mut s);
@@ -4874,10 +4440,7 @@ fn switch_workspace(state: &State, idx: usize) {
         let stack = s.stack.clone();
         let stack_name = format!("ws-{}", s.workspaces[idx].id);
         let focus_root = s.workspaces[idx].root.clone();
-        // Treat the workspace switch as the user acknowledging any pending
-        // turn-complete signals for tabs in this workspace. Reconcile no
-        // longer auto-clears, so without this explicit clear the blue tint
-        // would persist forever on cross-workspace attention.
+        // Switch acknowledges pending turn-complete signals — reconcile doesn't auto-clear cross-workspace.
         let attn_tabs_to_clear = pane::workspace_tab_ids(&focus_root);
 
         let unread_handles = if s.workspaces[idx].unread {
@@ -5021,7 +4584,7 @@ fn toggle_sidebar(state: &State) {
             return;
         };
         let current = s.paned.position();
-        let is_visible = current > 10; // treat < 10px as collapsed
+        let is_visible = current > 10;
         if is_visible {
             s.sidebar_expanded_width = current;
         }
@@ -5044,7 +4607,6 @@ fn toggle_sidebar(state: &State) {
     }
 
     if is_visible {
-        // Collapse: animate position to 0, then hide sidebar.
         let target = adw::CallbackAnimationTarget::new({
             let p = paned.clone();
             move |value| {
@@ -5078,7 +4640,6 @@ fn toggle_sidebar(state: &State) {
         state.borrow_mut().sidebar_animation = Some(animation.clone());
         animation.play();
     } else {
-        // Expand: make sidebar visible, then animate position from 0 to remembered width.
         sidebar.set_visible(true);
         paned.set_position(0);
         let target = adw::CallbackAnimationTarget::new({
@@ -5114,10 +4675,6 @@ fn toggle_sidebar(state: &State) {
         animation.play();
     }
 }
-
-// ---------------------------------------------------------------------------
-// Split / close pane operations
-// ---------------------------------------------------------------------------
 
 struct SplitPaneOptions {
     initial_state: Option<PaneState>,
@@ -5160,9 +4717,8 @@ fn split_pane(
         options.skip_default_tab,
     );
 
-    // Mutate the data model and trigger async widget tree rebuild.
-    // The existing pane's GLArea will be unrealized then re-realized
-    // on separate ticks, avoiding the GTK4 GLArea breakage.
+    // Async widget rebuild: existing GLArea unrealizes then re-realizes on separate ticks
+    // to avoid GTK4 GLArea breakage.
     container.split(
         pane_widget,
         new_pane.clone().upcast(),
@@ -5191,13 +4747,11 @@ fn remove_pane_internal(state: &State, ws_id: &str, pane_widget: &gtk::Widget, p
 
     let Some(container) = container else { return };
 
-    // If this is the only pane, close the entire workspace
     if container.is_single_pane() {
         close_workspace_by_id(state, ws_id);
         return;
     }
 
-    // Mutate the data model and trigger async widget tree rebuild
     container.remove(pane_widget);
 
     if persist {
@@ -5234,8 +4788,6 @@ fn handle_split_with_tab(
     }
 }
 
-/// Find the focused pane widget (a gtk::Box with class limux-pane-toolbar child)
-/// by walking up from the currently focused widget.
 fn find_leaf_focused_pane(state: &State) -> Option<(String, gtk::Widget)> {
     let (ws_id, root, stack) = {
         let s = state.borrow();
@@ -5243,7 +4795,6 @@ fn find_leaf_focused_pane(state: &State) -> Option<(String, gtk::Widget)> {
         (ws.id.clone(), ws.root.clone(), s.stack.clone())
     };
 
-    // Get the window's focus widget and walk up to find a pane Box
     let window = stack.root()?.downcast::<gtk::Window>().ok()?;
     let focus = gtk::prelude::GtkWindowExt::focus(&window)?;
 
@@ -5470,7 +5021,7 @@ fn cycle_focused_pane_tab(state: &State, delta: i32) {
 fn close_focused_tab(state: &State) {
     if let Some((ws_id, pane_widget)) = find_focused_pane(state) {
         let parent = pane_widget.parent();
-        // If this is the only pane (parent is Stack), don't close — keep workspace alive
+        // Parent==Stack means it's the only pane; keep workspace alive.
         if let Some(ref p) = parent {
             if p.downcast_ref::<gtk::Stack>().is_some() {
                 return;
@@ -5490,7 +5041,6 @@ fn add_tab_to_focused_pane(_state: &State, _browser: bool) {
     }
 }
 
-/// Direction for pane navigation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Direction {
     Left,
@@ -5515,7 +5065,6 @@ struct NeighborScore {
     center_delta: i32,
 }
 
-/// Focus the neighboring pane in the given direction by walking the gtk::Paned tree.
 fn focus_pane_in_direction(state: &State, direction: Direction) {
     let (_ws_id, pane_widget) = match find_focused_pane(state) {
         Some(v) => v,
@@ -5523,27 +5072,23 @@ fn focus_pane_in_direction(state: &State, direction: Direction) {
     };
     let root = state.borrow().window.clone().upcast::<gtk::Widget>();
 
-    // Determine which axis and sides we care about.
     let (target_orientation, must_be_start) = match direction {
-        Direction::Left => (gtk::Orientation::Horizontal, false), // must be end_child to go left
-        Direction::Right => (gtk::Orientation::Horizontal, true), // must be start_child to go right
-        Direction::Up => (gtk::Orientation::Vertical, false),     // must be end_child to go up
-        Direction::Down => (gtk::Orientation::Vertical, true),    // must be start_child to go down
+        Direction::Left => (gtk::Orientation::Horizontal, false),
+        Direction::Right => (gtk::Orientation::Horizontal, true),
+        Direction::Up => (gtk::Orientation::Vertical, false),
+        Direction::Down => (gtk::Orientation::Vertical, true),
     };
 
-    // Walk up from the focused pane to find a gtk::Paned with the right
-    // orientation where the current subtree is on the correct side.
     let mut current: gtk::Widget = pane_widget.clone();
     loop {
         let parent = match current.parent() {
             Some(p) => p,
-            None => return, // reached the top without finding a valid split
+            None => return,
         };
         if let Some(paned) = parent.downcast_ref::<gtk::Paned>() {
             if paned.orientation() == target_orientation {
                 let is_start = paned.start_child().map(|c| c == current).unwrap_or(false);
                 if is_start == must_be_start {
-                    // Found the split point. Navigate to the sibling subtree.
                     let sibling = if must_be_start {
                         paned.end_child()
                     } else {
@@ -5553,12 +5098,10 @@ fn focus_pane_in_direction(state: &State, direction: Direction) {
                         let leaf =
                             best_directional_leaf_pane(&pane_widget, &sibling, &root, direction)
                                 .unwrap_or_else(|| {
-                                    // Fall back to the old edge-based heuristic if bounds
-                                    // are unavailable for some reason.
+                                    // Fallback when bounds unavailable.
                                     let prefer_start = !must_be_start;
                                     find_leaf_pane(&sibling, target_orientation, prefer_start)
                                 });
-                        // Find the GLArea inside the pane and focus it directly
                         if let Some(gl) = find_gl_area(&leaf) {
                             gl.grab_focus();
                         }
@@ -5711,13 +5254,11 @@ fn best_directional_leaf_pane(
     best.map(|(leaf, _)| leaf)
 }
 
-/// Recursively find the first visible GLArea inside a widget tree.
-/// For gtk::Stack containers, only descend into the visible child.
+/// For gtk::Stack, only descend into the visible child.
 pub(crate) fn find_gl_area(widget: &gtk::Widget) -> Option<gtk::GLArea> {
     if let Some(gl) = widget.downcast_ref::<gtk::GLArea>() {
         return Some(gl.clone());
     }
-    // For Stack widgets, only search the visible child
     if let Some(stack) = widget.downcast_ref::<gtk::Stack>() {
         if let Some(visible) = stack.visible_child() {
             return find_gl_area(&visible);
@@ -5734,16 +5275,13 @@ pub(crate) fn find_gl_area(widget: &gtk::Widget) -> Option<gtk::GLArea> {
     None
 }
 
-/// Descend a pane/split subtree to find a leaf pane widget.
-/// When encountering a gtk::Paned matching `axis`, prefer `start_child` if
-/// `prefer_start` is true (to find the nearest edge). For Paned widgets on
-/// the other axis, prefer start_child (arbitrary but consistent).
+/// On axis-matching Paned: pick start if `prefer_start`. On orthogonal Paned: always start.
 fn find_leaf_pane(widget: &gtk::Widget, axis: gtk::Orientation, prefer_start: bool) -> gtk::Widget {
     if let Some(paned) = widget.downcast_ref::<gtk::Paned>() {
         let pick_start = if paned.orientation() == axis {
             prefer_start
         } else {
-            true // arbitrary default for orthogonal splits
+            true
         };
         let child = if pick_start {
             paned.start_child()
@@ -5755,7 +5293,6 @@ fn find_leaf_pane(widget: &gtk::Widget, axis: gtk::Orientation, prefer_start: bo
             None => widget.clone(),
         }
     } else {
-        // Leaf pane — this is a pane gtk::Box
         widget.clone()
     }
 }
@@ -5792,7 +5329,6 @@ fn mark_workspace_unread_with_message(state: &State, ws_id: &str, message: &str)
             ws.notify_label.remove_css_class("limux-notify-msg");
             ws.notify_label.add_css_class("limux-notify-msg-unread");
             ws.notify_label.set_visible(true);
-            // Add glow pulse to the sidebar row box
             if let Some(row_box) = ws.sidebar_row.child() {
                 row_box.add_css_class("limux-sidebar-row-unread");
             }
@@ -5952,34 +5488,27 @@ mod tests {
     #[test]
     fn drop_zone_partitions_row_into_quarter_half_quarter() {
         let h = 40.0;
-        // Top quarter → reorder above.
         assert_eq!(drop_zone_for_y(0.0, h), DropZone::Above);
         assert_eq!(drop_zone_for_y(9.0, h), DropZone::Above);
-        // Middle 50% → merge.
         assert_eq!(drop_zone_for_y(10.0, h), DropZone::Merge);
         assert_eq!(drop_zone_for_y(20.0, h), DropZone::Merge);
         assert_eq!(drop_zone_for_y(29.99, h), DropZone::Merge);
-        // Bottom quarter → reorder below.
         assert_eq!(drop_zone_for_y(30.0, h), DropZone::Below);
         assert_eq!(drop_zone_for_y(39.9, h), DropZone::Below);
-        // Degenerate height → merge by default (drop is acknowledged).
+        // Degenerate height → merge (drop is acknowledged).
         assert_eq!(drop_zone_for_y(0.0, 0.0), DropZone::Merge);
     }
 
     #[test]
     fn path_is_ancestor_or_equal_handles_boundaries() {
-        // Equal paths match.
         assert!(path_is_ancestor_or_equal("/project", "/project"));
-        // True ancestor.
         assert!(path_is_ancestor_or_equal("/project", "/project/e2e"));
         assert!(path_is_ancestor_or_equal("/project", "/project/e2e/foo"));
-        // Path-component boundary — ancestor must end at a `/`.
+        // Component boundary — ancestor must end at `/`.
         assert!(!path_is_ancestor_or_equal("/project", "/project-other"));
         assert!(!path_is_ancestor_or_equal("/project/e2e", "/project/e2e-bak"));
-        // Trailing slashes don't break equality.
         assert!(path_is_ancestor_or_equal("/project/", "/project"));
         assert!(path_is_ancestor_or_equal("/project", "/project/"));
-        // Descendant-then-ancestor isn't a match (only the other direction).
         assert!(!path_is_ancestor_or_equal("/project/e2e", "/project"));
     }
 
@@ -6054,8 +5583,6 @@ mod tests {
 
     #[test]
     fn unpinned_workspace_cannot_move_above_favorites() {
-        // Remaining order after removing dragged workspace:
-        // [fav, fav, unfav, unfav]
         let after_removal = [true, true, false, false];
         let clamped = clamp_workspace_insert_index_for_pinning(&after_removal, false, 0);
         assert_eq!(clamped, 2);
@@ -6063,8 +5590,6 @@ mod tests {
 
     #[test]
     fn favorite_workspace_cannot_move_below_unpinned() {
-        // Remaining order after removing dragged favorite:
-        // [fav, fav, unfav, unfav]
         let after_removal = [true, true, false, false];
         let clamped =
             clamp_workspace_insert_index_for_pinning(&after_removal, true, after_removal.len());

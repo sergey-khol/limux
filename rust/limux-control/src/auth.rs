@@ -2,7 +2,6 @@ use std::io;
 use std::mem::size_of;
 use std::os::fd::AsRawFd;
 
-/// Information about the connected peer process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerInfo {
     pub pid: u32,
@@ -13,11 +12,11 @@ pub struct PeerInfo {
 /// Access policy for the Limux Unix control socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocketControlMode {
-    /// Allow only descendant processes of the Limux server from the same user.
+    /// Same-user descendant processes of the Limux server only.
     LimuxOnly,
-    /// Allow any connection from the same local user.
+    /// Any connection from the same local user.
     LocalUser,
-    /// Allow any local connection that can reach the socket path.
+    /// Any local connection that can reach the socket path.
     AllowAll,
 }
 

@@ -1,22 +1,10 @@
-//! Sidecar files written by Claude Code / Codex `SessionStart` hooks to
-//! associate a limux tab UUID with the most recent agent session that ran in
-//! it. Path: `~/.config/limux-tabs/<tab_id>.json`.
-//!
-//! Format:
-//!     {
-//!       "tab_id":          "...",
-//!       "tool":            "claude" | "codex",
-//!       "session_id":      "...",
-//!       "transcript_path": "/.../<id>.jsonl",
-//!       "cwd":             "...",
-//!       "started_at":      "2026-04-27T12:53:56Z",
-//!       "graceful_exit":   false,    // claude only — codex has no SessionEnd
-//!       "ended_at":        "..."     // present only when graceful_exit
-//!     }
-//!
-//! On tab restore, limux consults this file. If the JSONL still exists and the
-//! session was not gracefully exited, the tab is launched with the appropriate
-//! resume command instead of the default shell.
+//! Sidecar files at `~/.config/limux-tabs/<tab_id>.json` associate a limux
+//! tab UUID with the most recent agent session run in it. Written by
+//! Claude/Codex `SessionStart` hooks. Schema:
+//!   { tab_id, tool: "claude"|"codex", session_id, transcript_path, cwd,
+//!     started_at, graceful_exit (claude only), ended_at (if graceful) }
+//! On tab restore, if the JSONL exists and `graceful_exit` is false, the tab
+//! launches the resume command instead of the default shell.
 
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -36,47 +24,31 @@ struct Sidecar {
     started_at: String,
     #[serde(default)]
     attention: bool,
-    /// ISO-8601 timestamp set by the Stop/notify hooks on each turn-complete
-    /// event. Never cleared by limux — only the `attention` boolean flips
-    /// when the user reads it. Used by the recent-sessions list as the
-    /// "last activity" key so opening/resuming a session doesn't reorder it
-    /// (only an actual completed turn does).
+    /// Set by Stop/notify hooks on turn-complete. Never cleared by limux
+    /// (only `attention` flips on read) — used as the recent-sessions
+    /// "last activity" key so opening/resuming doesn't reorder rows.
     #[serde(default)]
     attention_at: Option<String>,
-    /// Most recent user prompt, written by claude's `UserPromptSubmit` hook
-    /// (`~/.claude/hooks/limux-prompt.sh`) the moment the user hits enter —
-    /// before claude has appended the message to the transcript JSONL.
-    /// Lets the sidebar's description line update on submit instead of
-    /// waiting for the Stop hook. Truncated to ~500 chars by the hook.
+    /// Written by claude's `UserPromptSubmit` hook the instant the user hits
+    /// enter — before claude appends to the JSONL — so the sidebar updates
+    /// on submit instead of waiting for Stop. Truncated to ~500 chars.
     #[serde(default)]
     last_prompt: Option<String>,
-    /// Coarse agent activity: `"working"` (prompt submitted, no Stop yet),
-    /// `"idle"` (between turns / session start / session end), or absent
-    /// (legacy sidecars before this field existed). Used to drive an
-    /// "agent is currently running" indicator on the sidebar, separate
-    /// from `attention` (which is the "unread turn-complete" badge).
+    /// `"working"` | `"idle"` | absent (legacy). Drives the orange
+    /// agent-running tint; orthogonal to `attention` (blue unread badge).
     #[serde(default)]
     state: Option<String>,
 }
 
-/// Per-tab agent state snapshot used by the sidebar highlight logic.
-/// Built from the sidecar files in `~/.config/limux-tabs/`. One entry per
-/// sidecar that has either `attention=true` OR a non-idle `state` —
-/// idle/missing state is the default and needs no visual.
+/// Per-tab agent state snapshot for sidebar highlighting. One entry per
+/// sidecar with `attention=true` OR non-idle `state` (idle is the default).
 #[derive(Debug, Clone)]
 pub struct AttentionEntry {
     pub tab_id: String,
-    /// True when the agent finished a turn and the user hasn't focused this
-    /// workspace since. Cleared by `clear_attention` from the GTK side.
     pub attention: bool,
-    /// `"working"` while a prompt is being answered. Set by `UserPromptSubmit`
-    /// hooks, cleared (to `"idle"`) by `Stop` / `SessionEnd` / `SessionStart`.
-    /// None for legacy sidecars predating the field.
     pub state: Option<String>,
 }
 
-/// One entry in the "Recent Sessions" sidebar section. Built from the sidecar
-/// dir, sorted by transcript mtime descending.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct RecentSession {
@@ -84,16 +56,11 @@ pub struct RecentSession {
     pub tool: String,
     pub cwd: String,
     pub session_id: String,
-    /// Short label (cwd basename, falling back to "~" or "session_id"[..8]).
     pub title: String,
-    /// First real user prompt from the transcript, truncated. Empty if none
-    /// could be parsed (e.g. fresh session before any user message).
     pub description: String,
-    /// Last activity time — transcript file mtime if available, else sidecar mtime.
     pub last_activity: std::time::SystemTime,
-    /// Path to the agent's JSONL transcript on disk (empty if the sidecar
-    /// didn't record one). Exposed so the search bar can read the file body
-    /// to match against every prompt, not just the cached description.
+    /// Exposed so the search bar can scan the full transcript body, not just
+    /// the cached description.
     pub transcript_path: String,
 }
 
@@ -106,8 +73,7 @@ fn sidecar_dir() -> Option<PathBuf> {
     Some(dirs::home_dir()?.join(".config").join("limux-tabs"))
 }
 
-/// `~/.config/limux-tabs` — exposed so the GUI can install a `gio::FileMonitor`
-/// on the directory.
+/// Exposed so the GUI can install a `gio::FileMonitor` on the directory.
 pub fn sidecar_dir_path() -> Option<PathBuf> {
     sidecar_dir()
 }
@@ -116,12 +82,9 @@ fn sidecar_path(tab_id: &str) -> Option<PathBuf> {
     Some(sidecar_dir()?.join(format!("{tab_id}.json")))
 }
 
-/// Look up a sidecar for `tab_id` and return a resume plan if the session is
-/// still resumable on tab restore. Returns None for any of:
-///   - sidecar missing or unparseable
-///   - graceful_exit=true (the user typed /exit, don't auto-resume)
-///   - referenced JSONL transcript no longer exists
-///   - unknown `tool` value
+/// Resume plan for tab restore. None if sidecar missing/unparseable,
+/// `graceful_exit=true` (user typed /exit — don't auto-resume), transcript
+/// gone, or unknown `tool`.
 pub fn lookup_resume(tab_id: &str) -> Option<ResumePlan> {
     let plan = resume_plan_for(tab_id)?;
     if read_sidecar(tab_id).map(|s| s.graceful_exit).unwrap_or(false) {
@@ -130,9 +93,8 @@ pub fn lookup_resume(tab_id: &str) -> Option<ResumePlan> {
     Some(plan)
 }
 
-/// Build a resume plan for `tab_id` ignoring `graceful_exit` (the user clicked
-/// the recent-sessions list, so they explicitly want to resume regardless of
-/// how the previous tab ended). Still requires the transcript to exist.
+/// Resume plan ignoring `graceful_exit` (user explicitly clicked the
+/// recent-sessions row). Still requires the transcript to exist.
 pub fn resume_plan_for(tab_id: &str) -> Option<ResumePlan> {
     let sidecar = read_sidecar(tab_id)?;
     if sidecar.session_id.is_empty() {
@@ -144,7 +106,7 @@ pub fn resume_plan_for(tab_id: &str) -> Option<ResumePlan> {
         return None;
     }
     let command = match sidecar.tool.as_str() {
-        // Default to claude for legacy sidecars written before the `tool` field existed.
+        // Empty = legacy sidecars predating the `tool` field.
         "" | "claude" => format!("claude --resume {}", sidecar.session_id),
         "codex" => format!("codex resume {}", sidecar.session_id),
         _ => return None,
@@ -161,11 +123,9 @@ fn read_sidecar(tab_id: &str) -> Option<Sidecar> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Return the `session_id` recorded in `tab_id`'s sidecar, if any. Used by
-/// the sidebar to map "this live tab" back to its agent session so a pool
-/// entry surfaced by `recent_sessions()` under one tab_id can be re-pointed
-/// at a *live* tab_id sharing the same session_id (otherwise pane::tab_title
-/// and the click handler resolve against a dead/stale tab_id).
+/// Maps a tab_id to its session_id so recent-sessions clicks can be
+/// re-pointed at a live tab sharing the same session (avoiding stale tab_id
+/// resolution in pane::tab_title and the click handler).
 pub fn session_id_for_tab(tab_id: &str) -> Option<String> {
     let sidecar = read_sidecar(tab_id)?;
     if sidecar.session_id.is_empty() {
@@ -175,17 +135,9 @@ pub fn session_id_for_tab(tab_id: &str) -> Option<String> {
     }
 }
 
-/// Build a minimal `RecentSession` straight from `tab_id`'s sidecar, without
-/// requiring the transcript file to exist yet. Used by the per-workspace
-/// session expansion as a fallback when `recent_sessions()` hasn't yet
-/// surfaced this session (it filters out entries whose transcript file
-/// isn't on disk, so fresh agent sessions where the JSONL hasn't been
-/// touched yet wouldn't show up — and the user wants the row to appear as
-/// soon as the agent starts, not only after the first response).
-///
-/// `last_activity` is the sidecar mtime (best signal we have without a
-/// transcript). `description` is parsed if the transcript exists, else
-/// empty.
+/// `RecentSession` straight from the sidecar without requiring a transcript
+/// on disk yet — used by per-workspace session expansion so fresh agent
+/// sessions show up immediately, not only after the first response.
 pub fn session_for_tab(tab_id: &str) -> Option<RecentSession> {
     let sidecar = read_sidecar(tab_id)?;
     if sidecar.session_id.is_empty() {
@@ -226,12 +178,8 @@ pub fn session_for_tab(tab_id: &str) -> Option<RecentSession> {
     })
 }
 
-/// Scan the sidecar directory and return one entry per tab whose sidecar
-/// carries any actionable agent state — either `attention: true` (the agent
-/// finished a turn the user hasn't seen) or `state == "working"` (a prompt
-/// is currently being answered). Sidecars in the default idle state are
-/// skipped so callers don't pay for tabs that need no badge. Best-effort:
-/// malformed or unreadable sidecars are silently skipped.
+/// One entry per tab needing a sidebar badge: `attention: true` (unread
+/// turn-complete) or `state == "working"` (mid-turn). Idle sidecars skipped.
 pub fn read_attention_entries() -> Vec<AttentionEntry> {
     let Some(dir) = sidecar_dir() else {
         return Vec::new();
@@ -268,10 +216,8 @@ pub fn read_attention_entries() -> Vec<AttentionEntry> {
     out
 }
 
-/// Clear the `attention` flag on `tab_id`'s sidecar by atomically rewriting it
-/// with `attention: false` and `attention_at` removed. No-op if the sidecar
-/// doesn't exist or is unparseable; errors are silently swallowed (this runs
-/// from the GTK main loop).
+/// Atomically flip `attention` to false. No-op / silent on errors — runs
+/// from the GTK main loop.
 pub fn clear_attention(tab_id: &str) {
     let Some(path) = sidecar_path(tab_id) else {
         return;
@@ -289,8 +235,8 @@ pub fn clear_attention(tab_id: &str) {
     if !was_set {
         return;
     }
-    // Only flip the boolean. `attention_at` is preserved as a monotonic
-    // "last turn-complete" timestamp the recent-sessions list orders by.
+    // Preserve `attention_at` — recent-sessions orders by it as monotonic
+    // "last turn-complete" so reads don't reshuffle the list.
     map.insert("attention".to_string(), serde_json::Value::Bool(false));
     let Ok(serialized) = serde_json::to_vec_pretty(&value) else {
         return;
@@ -301,9 +247,8 @@ pub fn clear_attention(tab_id: &str) {
     }
 }
 
-/// Snapshot the sidecar directory: a list of `(tab_id, sidecar_mtime)`. Used
-/// by the recent-sessions UI to detect when the listing needs to be rebuilt
-/// without parsing any transcripts.
+/// `(tab_id, sidecar_mtime)` snapshot — lets the UI detect listing changes
+/// without parsing transcripts.
 pub fn sidecar_snapshot() -> Vec<(String, std::time::SystemTime)> {
     let Some(dir) = sidecar_dir() else {
         return Vec::new();
@@ -329,10 +274,8 @@ pub fn sidecar_snapshot() -> Vec<(String, std::time::SystemTime)> {
     out
 }
 
-/// Build the most-recent-N agent sessions list. Sorted by transcript mtime
-/// descending, falling back to sidecar mtime. Each entry has a short title
-/// (cwd basename) and a description (first real user prompt from the
-/// transcript). Best-effort: malformed sidecars/transcripts are skipped.
+/// Most-recent-N agent sessions for the sidebar. Best-effort: malformed
+/// sidecars/transcripts are skipped.
 pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
     let Some(dir) = sidecar_dir() else {
         return Vec::new();
@@ -341,37 +284,24 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
         return Vec::new();
     };
 
-    // Rank candidates by activity time *before* parsing transcripts, so we only
-    // pay the parse cost on the top `limit` entries.
+    // Rank by activity before parsing transcripts so parse cost only hits
+    // the top `limit` entries.
     struct Candidate {
         tab_id: String,
         tool: String,
         cwd: String,
         session_id: String,
         transcript_path: String,
-        /// Per-sidecar attention_at (ISO parsed). Used to derive the
-        /// session-wide activity timestamp below.
         attention_at: Option<std::time::SystemTime>,
-        /// Per-sidecar started_at (ISO parsed). The MIN across siblings of
-        /// the same session_id is used as activity when no attention_at
-        /// signal exists — that keeps a row from jumping when the user
-        /// clicks it (which writes a fresh sidecar with started_at = now).
         started_at: Option<std::time::SystemTime>,
-        /// Transcript file mtime — used as a final fallback only.
         transcript_mtime: Option<std::time::SystemTime>,
-        /// Computed below in a propagation pass: the session-wide activity
-        /// time used for sorting.
         last_activity: std::time::SystemTime,
-        /// Sidecar file mtime — bumped on SessionStart, Stop, and attention
-        /// clear. Used as a tiebreaker for dedupe: when two sidecars share a
-        /// transcript (a dead pre-resume sidecar + a live post-resume sidecar
-        /// for the same `session_id`), the live one always has the fresher
-        /// sidecar mtime, so we keep it and discard the dead one.
+        /// Dedupe tiebreaker: between a dead pre-resume sidecar and a live
+        /// post-resume sidecar for the same session_id, the live one has the
+        /// fresher mtime, so we keep it.
         sidecar_mtime: std::time::SystemTime,
-        /// `last_prompt` carried over from the sidecar — set by the
-        /// UserPromptSubmit hook on each submit. Wins over transcript-parsed
-        /// description below, since we see it before claude even writes the
-        /// message to the transcript JSONL.
+        /// Wins over transcript-parsed description — UserPromptSubmit fires
+        /// before claude writes the message to the JSONL.
         last_prompt: Option<String>,
     }
     let mut candidates: Vec<Candidate> = Vec::new();
@@ -400,9 +330,8 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
         let sidecar_mtime = std::fs::metadata(&path)
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH);
-        // Activity inputs are captured per-sidecar here; the actual
-        // `last_activity` used for sorting is computed after the loop, where
-        // siblings sharing a session_id propagate their signals to each other.
+        // Per-sidecar inputs; final `last_activity` is computed post-loop
+        // via cross-sibling propagation by session_id.
         let attention_at_opt = sidecar.attention_at.as_deref().and_then(parse_iso8601_z);
         let started_at_opt = if sidecar.started_at.is_empty() {
             None
@@ -431,19 +360,17 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
         });
     }
 
-    // Propagate activity signals across sibling sidecars sharing a session_id.
-    // Clicking a recent-session row spawns a new tab with a fresh tab_id and
-    // a fresh SessionStart hook firing, which writes a *second* sidecar for
-    // the same session_id with `started_at = now` and no `attention_at`. If
-    // we sorted that sidecar in isolation, its fresh started_at would push
-    // the row to the top of the list. Instead, compute one activity timestamp
-    // per session_id:
-    //   1. Max `attention_at` across siblings — a real turn-complete in any
-    //      sidecar (live or historical) bumps the session.
-    //   2. Else min `started_at` across siblings — the original creation
-    //      time, so a click-resume doesn't change the row's position.
-    //   3. Else min `transcript_mtime` across siblings.
-    //   4. Else the sidecar's own mtime.
+    // Propagate activity across sibling sidecars sharing a session_id:
+    // clicking a recent-session row writes a fresh sidecar with new
+    // started_at and no attention_at, which would push it to the top in
+    // isolation. Per-session activity:
+    //   1. max(attention_at) across siblings — real turn-complete bumps it.
+    //   2. else min(started_at) — original creation, click-resume doesn't reorder.
+    //   3. else min(transcript_mtime).
+    //   4. else sidecar mtime.
+    // INVARIANT (see memory: recent_sessions_ordering.md): SessionStart
+    // capture hooks must preserve `attention_at`/`started_at` across
+    // sub-events (compact/resume/clear), or this ordering collapses.
     use std::collections::HashMap;
     struct SessionActivity {
         attention_at: Option<std::time::SystemTime>,
@@ -479,27 +406,21 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
                 .unwrap_or(c.sidecar_mtime);
         }
     }
-    // Drop sessions whose transcript file was deleted — we can't resume those,
-    // so showing them in the list would just produce dead clicks.
+    // Deleted transcript = unresumable, would only produce dead clicks.
     candidates.retain(|c| {
         !c.transcript_path.is_empty() && Path::new(&c.transcript_path).exists()
     });
 
-    // Sort by activity desc, breaking ties on sidecar mtime desc. The
-    // tiebreak matters when several sidecars share a transcript (live tab
-    // plus orphan dead-tab sidecars from earlier resumes): the live tab's
-    // sidecar always wins because every hook write bumps its mtime past the
-    // dead one's frozen timestamp.
+    // Tiebreak on sidecar mtime so when siblings share a transcript, the
+    // live tab's sidecar (most recently hook-written) beats orphan ones.
     candidates.sort_by(|a, b| {
         b.last_activity
             .cmp(&a.last_activity)
             .then_with(|| b.sidecar_mtime.cmp(&a.sidecar_mtime))
     });
 
-    // Dedupe by session_id, keeping the most-recent sidecar per session.
-    // After dedupe the surviving entry is the live tab's sidecar (see comment
-    // on `sidecar_mtime` above) — exactly what `navigate_to_tab` needs to
-    // find an existing tab instead of spawning a duplicate.
+    // Dedupe by session_id; survivor is the live tab's sidecar (per the
+    // sort above) — what `navigate_to_tab` needs to avoid duplicates.
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     candidates.retain(|c| seen.insert(c.session_id.clone()));
 
@@ -509,12 +430,8 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
         .into_iter()
         .map(|c| {
             let title = title_for(&c.cwd, &c.session_id);
-            // Prefer the sidecar's `last_prompt` (UserPromptSubmit hook
-            // writes it the instant the user hits enter) over re-parsing
-            // the transcript JSONL. The transcript only catches up after
-            // claude appends the message itself, which happens after the
-            // hook returns — so the sidecar value is the freshest signal
-            // of what the user just typed.
+            // `last_prompt` is fresher than the transcript: UserPromptSubmit
+            // fires before claude appends the message to the JSONL.
             let description = c
                 .last_prompt
                 .filter(|s| !s.is_empty())
@@ -553,17 +470,9 @@ fn title_for(cwd: &str, session_id: &str) -> String {
     session_id.to_string()
 }
 
-/// Pick the best one-line description for a session. Reads only the tail of
-/// the transcript (last 256 KB) — both claude's `ai-title` / `last-prompt`
-/// records and any user message we'd want as a fallback are appended over
-/// time, so the most recent ones live near the end.
-///
-/// Priority:
-///   - **Claude**: latest `ai-title.aiTitle` → latest `last-prompt.lastPrompt`
-///     → latest real user message → None.
-///   - **Codex**: latest `event_msg.payload.user_message.message` (what the
-///     user actually typed in the TUI) → latest `response_item` user content
-///     → None. Codex doesn't auto-title sessions.
+/// One-line session description from the transcript tail (last 256 KB).
+/// Priority — claude: ai-title → last-prompt → latest user message.
+/// Codex (no auto-title): event_msg user_message → response_item user.
 fn session_description(path: &str, tool: &str) -> Option<String> {
     if path.is_empty() {
         return None;
@@ -571,9 +480,8 @@ fn session_description(path: &str, tool: &str) -> Option<String> {
     let bytes = read_tail(Path::new(path), 256 * 1024).ok()?;
     let text = std::str::from_utf8(&bytes).ok()?;
 
-    // Track latest occurrence of each candidate type by walking forward; the
-    // last one wins because claude updates ai-title and last-prompt
-    // periodically as the session evolves.
+    // Walk forward; last occurrence wins (claude rewrites ai-title /
+    // last-prompt periodically).
     let mut latest_ai_title: Option<String> = None;
     let mut latest_last_prompt: Option<String> = None;
     let mut latest_user_message: Option<String> = None;
@@ -618,13 +526,9 @@ fn session_description(path: &str, tool: &str) -> Option<String> {
         .or(latest_user_message)
 }
 
-/// Read up to `max_bytes` of `path` and return every user-prompt text body
-/// concatenated, lowercased, with internal "user" turns (slash-commands,
-/// system reminders, env blobs) stripped. Used by the Recent Sessions
-/// search bar to match against full conversation bodies, not just the
-/// cached one-line description.
-///
-/// Returns `None` if the file can't be opened or contains no user prompts.
+/// Concatenated lowercased user prompts from the transcript tail (slash
+/// commands / system reminders / env blobs stripped). Powers the Recent
+/// Sessions full-body search. None if unreadable or no user prompts.
 pub fn transcript_prompt_haystack(path: &str, tool: &str, max_bytes: usize) -> Option<String> {
     if path.is_empty() {
         return None;
@@ -672,7 +576,7 @@ pub fn transcript_prompt_haystack(path: &str, tool: &str, max_bytes: usize) -> O
     Some(out.to_lowercase())
 }
 
-/// Mtime of `path`, used as the cache key for `transcript_prompt_haystack`.
+/// Cache key for `transcript_prompt_haystack`.
 pub fn transcript_mtime(path: &str) -> Option<std::time::SystemTime> {
     if path.is_empty() {
         return None;
@@ -680,8 +584,8 @@ pub fn transcript_mtime(path: &str) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// Read the last `max_bytes` of `path`. Drops a leading partial line so the
-/// caller always parses whole JSONL records.
+/// Tail read that drops a leading partial line so callers always parse
+/// whole JSONL records.
 fn read_tail(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path)?;
@@ -691,7 +595,6 @@ fn read_tail(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     f.seek(SeekFrom::Start(start))?;
     let mut buf = vec![0u8; take as usize];
     f.read_exact(&mut buf)?;
-    // If we cut into the middle of a line, drop the partial prefix.
     if start > 0 {
         if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
             buf.drain(..=nl);
@@ -700,9 +603,8 @@ fn read_tail(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Claude's `ai-title` is a bookkeeping line emitted periodically with the
-/// model's auto-generated short title for the session.
-/// Shape: `{"type":"ai-title","aiTitle":"...","sessionId":"..."}`.
+/// `{"type":"ai-title","aiTitle":"...","sessionId":"..."}` — claude's
+/// periodic auto-generated session title.
 fn extract_claude_ai_title(value: &serde_json::Value) -> Option<String> {
     if value.get("type").and_then(|v| v.as_str()) != Some("ai-title") {
         return None;
@@ -715,9 +617,8 @@ fn extract_claude_ai_title(value: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// Claude's `last-prompt` is a bookkeeping line emitted on every user prompt
-/// with the most recent prompt text.
-/// Shape: `{"type":"last-prompt","lastPrompt":"...","sessionId":"..."}`.
+/// `{"type":"last-prompt","lastPrompt":"...","sessionId":"..."}` — claude's
+/// per-prompt bookkeeping line with the most recent prompt text.
 fn extract_claude_last_prompt(value: &serde_json::Value) -> Option<String> {
     if value.get("type").and_then(|v| v.as_str()) != Some("last-prompt") {
         return None;
@@ -728,10 +629,9 @@ fn extract_claude_last_prompt(value: &serde_json::Value) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Claude transcript line shape (relevant fields):
-///   { "type": "user", "isMeta": false,
-///     "message": { "role": "user", "content": "..." | [...] }, ... }
-/// Returns the raw text on a real user prompt, or None for meta/command/system rows.
+/// Claude transcript user row:
+///   { type:"user", isMeta:false, message:{ role:"user", content: "..."|[...] } }
+/// None for meta/command/system rows.
 fn extract_claude_user_text(value: &serde_json::Value) -> Option<String> {
     if value.get("type").and_then(|v| v.as_str()) != Some("user") {
         return None;
@@ -763,17 +663,10 @@ fn extract_claude_user_text(value: &serde_json::Value) -> Option<String> {
     Some(text)
 }
 
-/// Codex transcript user-message extraction. Two shapes are accepted:
-///
-///   1. TUI input (preferred — what the user actually typed):
-///      { "type": "event_msg", "payload": { "type": "user_message", "message": "..." } }
-///
-///   2. API-formatted message (used when codex sends to the model):
-///      { "type": "response_item",
-///        "payload": { "type": "message", "role": "user",
-///                     "content": [{ "type": "input_text", "text": "..." }] } }
-///
-/// Returns the raw text on a real user prompt, or None otherwise.
+/// Codex user-message shapes:
+///   1. TUI input: { type:"event_msg", payload:{ type:"user_message", message:"..." } }
+///   2. API-fmt:   { type:"response_item", payload:{ type:"message", role:"user",
+///                   content:[{ type:"input_text", text:"..." }] } }
 fn extract_codex_user_text(value: &serde_json::Value) -> Option<String> {
     let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
     let payload = value.get("payload")?;
@@ -816,15 +709,13 @@ fn extract_codex_user_text(value: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// Drop session-internal user messages (slash commands, system reminders, env
-/// blobs) and squash whitespace. Returns None if the prompt is essentially
-/// empty after cleaning.
+/// Strip non-user "user" turns (slash commands, system reminders, env
+/// blobs), squash whitespace, truncate. None if effectively empty.
 fn sanitize_prompt(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    // Skip non-user content that gets logged as "user" turns.
     let skip_prefixes = [
         "<command-name>",
         "<local-command-caveat>",
@@ -836,7 +727,6 @@ fn sanitize_prompt(raw: &str) -> Option<String> {
         return None;
     }
 
-    // Collapse whitespace into single spaces; cap length.
     let mut collapsed = String::with_capacity(trimmed.len().min(160));
     let mut last_was_space = false;
     for ch in trimmed.chars() {
@@ -866,10 +756,9 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Best-effort cleanup of stale sidecar files. Deletes any file whose
-/// `started_at` is older than [`SIDECAR_GC_AFTER_DAYS`] days, falling back to
-/// the file's mtime for entries that lack the field. Logs but does not propagate
-/// errors — this runs at startup and must never block window creation.
+/// Delete sidecars older than [`SIDECAR_GC_AFTER_DAYS`] by `started_at`
+/// (fallback: mtime). Best-effort — runs at startup, must never block
+/// window creation.
 pub fn gc_stale_sidecars() {
     let Some(dir) = sidecar_dir() else { return };
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -897,7 +786,6 @@ fn file_started_before(path: &Path, cutoff: std::time::SystemTime) -> Option<boo
     if sidecar.started_at.is_empty() {
         return None;
     }
-    // started_at is ISO-8601 like "2026-04-27T12:53:56Z". Parse minimal subset.
     let started = parse_iso8601_z(&sidecar.started_at)?;
     Some(started < cutoff)
 }
@@ -911,7 +799,6 @@ fn file_mtime_before(path: &Path, cutoff: std::time::SystemTime) -> bool {
 
 /// Parse "YYYY-MM-DDTHH:MM:SSZ" into a SystemTime. None on any malformed input.
 fn parse_iso8601_z(s: &str) -> Option<std::time::SystemTime> {
-    // Bytes layout: 0123-56-89T12:45:78Z  → 20 chars.
     if s.len() != 20 || !s.ends_with('Z') {
         return None;
     }
@@ -935,8 +822,7 @@ fn parse_iso8601_z(s: &str) -> Option<std::time::SystemTime> {
     Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64))
 }
 
-/// Howard Hinnant's days_from_civil formula — converts (Y, M, D) to days since
-/// 1970-01-01. Valid for civil dates from -32768-01-01 onward.
+/// Howard Hinnant's days_from_civil: (Y,M,D) → days since 1970-01-01.
 fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -950,15 +836,14 @@ fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
 mod tests {
     use super::*;
 
-    /// Tests that override `HOME` to redirect the sidecar dir must hold this
-    /// mutex — env vars are process-wide and Cargo runs tests in parallel.
+    /// HOME override is process-wide; serialize against parallel tests.
     static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn parses_iso8601() {
         let t = parse_iso8601_z("2026-04-27T12:53:56Z").unwrap();
         let secs = t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        // 2026-04-27 12:53:56 UTC → 1777294436 (matches `date -u -d ... +%s`)
+        // 2026-04-27 12:53:56 UTC → 1777294436 (matches `date -u -d ... +%s`).
         assert_eq!(secs, 1777294436);
     }
 
@@ -971,28 +856,23 @@ mod tests {
 
     #[test]
     fn extracts_claude_user_text_skips_meta_and_commands() {
-        // Real user prompt → returned.
         let v: serde_json::Value = serde_json::from_str(
             r#"{"type":"user","isMeta":false,"message":{"role":"user","content":"hello world"}}"#,
         ).unwrap();
         assert_eq!(extract_claude_user_text(&v).as_deref(), Some("hello world"));
 
-        // isMeta=true → skipped.
         let v: serde_json::Value = serde_json::from_str(
             r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"<meta>"}}"#,
         ).unwrap();
-        let raw = extract_claude_user_text(&v);
-        // Extraction returns the raw text; sanitize_prompt is what filters it.
-        assert!(raw.is_none(), "isMeta should be filtered at extract step");
+        assert!(extract_claude_user_text(&v).is_none(), "isMeta filtered at extract");
 
-        // /clear command → extraction returns the raw, sanitize filters.
+        // Slash-commands extract raw but sanitize_prompt drops them.
         let v: serde_json::Value = serde_json::from_str(
             r#"{"type":"user","message":{"role":"user","content":"<command-name>/clear</command-name>"}}"#,
         ).unwrap();
         let raw = extract_claude_user_text(&v).unwrap();
         assert!(sanitize_prompt(&raw).is_none());
 
-        // Non-user row → skipped.
         let v: serde_json::Value =
             serde_json::from_str(r#"{"type":"file-history-snapshot"}"#).unwrap();
         assert!(extract_claude_user_text(&v).is_none());
@@ -1008,14 +888,12 @@ mod tests {
             Some("refactor the parser")
         );
 
-        // Environment context → extracted but sanitize will drop it.
         let v: serde_json::Value = serde_json::from_str(
             r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>cwd</environment_context>"}]}}"#,
         ).unwrap();
         let raw = extract_codex_user_text(&v).unwrap();
         assert!(sanitize_prompt(&raw).is_none());
 
-        // Assistant message → skipped.
         let v: serde_json::Value = serde_json::from_str(
             r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}}"#,
         ).unwrap();
@@ -1032,7 +910,6 @@ mod tests {
             Some("fix the parser")
         );
 
-        // Other event_msg types → skipped.
         let v: serde_json::Value = serde_json::from_str(
             r#"{"type":"event_msg","payload":{"type":"agent_message","message":"hi"}}"#,
         ).unwrap();
@@ -1058,7 +935,6 @@ mod tests {
             Some("how does X work?")
         );
 
-        // Wrong type → skipped.
         let v: serde_json::Value =
             serde_json::from_str(r#"{"type":"user","message":{"role":"user","content":"x"}}"#).unwrap();
         assert!(extract_claude_ai_title(&v).is_none());
@@ -1085,7 +961,6 @@ mod tests {
     fn session_description_falls_back_to_last_prompt_then_user_message() {
         let dir = tempfile::tempdir().unwrap();
 
-        // No ai-title → last-prompt wins.
         let p1 = dir.path().join("a.jsonl");
         std::fs::write(
             &p1,
@@ -1099,7 +974,6 @@ mod tests {
             Some("my latest")
         );
 
-        // No ai-title and no last-prompt → latest user message wins.
         let p2 = dir.path().join("b.jsonl");
         std::fs::write(
             &p2,
@@ -1135,12 +1009,10 @@ mod tests {
     #[test]
     fn recent_sessions_dedupe_picks_live_sidecar_when_transcripts_tie() {
         let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Two sidecars for the same session_id (one orphaned dead-tab, one
-        // live post-resume tab) point at the same transcript. The live one
-        // has a newer sidecar mtime; recent_sessions must surface its tab_id.
+        // Two sidecars for the same session_id (dead + live post-resume)
+        // share a transcript; live's newer mtime must win dedupe.
         let dir = tempfile::tempdir().unwrap();
 
-        // Override sidecar dir for the duration of the test.
         let original_home = std::env::var_os("HOME");
         std::env::set_var("HOME", dir.path());
 
@@ -1171,9 +1043,8 @@ mod tests {
             .unwrap();
         };
 
-        // Dead tab's sidecar first, then a tiny pause so the live one ends up
-        // with a strictly later mtime. (Filesystem mtime resolution is at
-        // least millisecond on every Linux fs we care about; 20ms is safe.)
+        // 20ms gap so live's mtime is strictly later (Linux fs resolution
+        // is at least ms).
         make_sidecar("dead-tab-id");
         std::thread::sleep(std::time::Duration::from_millis(20));
         make_sidecar("live-tab-id");
@@ -1185,7 +1056,6 @@ mod tests {
             "dedupe must keep the sidecar with the freshest mtime, not an orphan"
         );
 
-        // Restore HOME so other tests aren't affected.
         if let Some(h) = original_home {
             std::env::set_var("HOME", h);
         } else {
@@ -1196,10 +1066,9 @@ mod tests {
     #[test]
     fn recent_sessions_ordered_by_attention_at_not_transcript_mtime() {
         let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Two sessions. Session B's transcript was touched more recently
-        // (simulating a fresh `claude --resume B` write) but session A had
-        // a more recent *turn complete* (attention_at). The list must put
-        // A first — opening B shouldn't push it ahead of A.
+        // A's last turn-complete (attention_at) is newer; B's transcript was
+        // touched more recently (simulated resume). A must rank first —
+        // opening B shouldn't push it ahead.
         let dir = tempfile::tempdir().unwrap();
         let original_home = std::env::var_os("HOME");
         std::env::set_var("HOME", dir.path());
@@ -1211,7 +1080,7 @@ mod tests {
         std::fs::write(&trans_a, "{}").unwrap();
         std::fs::write(&trans_b, "{}").unwrap();
 
-        // Session A — last turn finished an hour ago; transcript is older.
+        // A: last turn an hour ago; older transcript.
         std::fs::write(
             sidecar_dir.join("tab-a.json"),
             serde_json::to_vec(&serde_json::json!({
@@ -1227,8 +1096,7 @@ mod tests {
         )
         .unwrap();
 
-        // Session B — last turn finished long ago; transcript was touched
-        // *just now* (simulating a fresh resume).
+        // B: last turn long ago; transcript touched now (fresh resume).
         std::fs::write(
             sidecar_dir.join("tab-b.json"),
             serde_json::to_vec(&serde_json::json!({
@@ -1243,8 +1111,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        // Touch B's transcript to "now" so its mtime > A's. With the old
-        // logic this would put B on top.
+        // Bump B's transcript mtime > A's — old logic would put B on top.
         let _ = std::fs::File::options()
             .write(true)
             .open(&trans_b)
@@ -1272,14 +1139,14 @@ mod tests {
         let content = "abc\ndefghi\nXYZ\n";
         std::fs::write(&path, content).unwrap();
 
-        // Read more than the file → no truncation.
+        // Read > file size → no truncation.
         let bytes = read_tail(&path, 1024).unwrap();
         assert_eq!(bytes, content.as_bytes());
 
-        // Read enough to land mid-first-line → leading partial dropped.
+        // Mid-first-line cut → leading partial dropped.
         let bytes = read_tail(&path, 10).unwrap();
         let s = std::str::from_utf8(&bytes).unwrap();
-        assert!(!s.starts_with("abc")); // partial chunk dropped
+        assert!(!s.starts_with("abc"));
         assert!(s.contains("XYZ"));
     }
 

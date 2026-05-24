@@ -1,8 +1,5 @@
-//! PaneWidget: a tabbed container with action icons in the tab bar.
-//!
+//! PaneWidget: tabbed container with action icons in the tab bar.
 //! Layout: [tab1 x] [tab2 x] ... ←spacer→ [terminal] [browser] [split-h] [split-v] [close]
-//!
-//! All on one line. Tabs left-justified, icons right-justified.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -151,10 +148,6 @@ pub fn set_workspace_dragging_all(active: bool) {
     });
 }
 
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
 type PaneSplitCallback = dyn Fn(&gtk::Widget, gtk::Orientation);
 type PaneWidgetCallback = dyn Fn(&gtk::Widget);
 type PaneSignalCallback = dyn Fn();
@@ -255,10 +248,6 @@ struct TabContextMenuContext {
     label: gtk::Label,
     pin_icon: gtk::Label,
 }
-
-// ---------------------------------------------------------------------------
-// CSS
-// ---------------------------------------------------------------------------
 
 pub const PANE_CSS: &str = r#"
 .limux-pane-header {
@@ -392,10 +381,6 @@ pub const PANE_CSS: &str = r#"
 }
 "#;
 
-// ---------------------------------------------------------------------------
-// PaneWidget builder
-// ---------------------------------------------------------------------------
-
 pub fn create_pane(
     callbacks: Rc<PaneCallbacks>,
     shortcuts: Rc<ResolvedShortcutConfig>,
@@ -409,7 +394,6 @@ pub fn create_pane(
         .vexpand(true)
         .build();
 
-    // The single header line: tabs (left) + action icons (right)
     let header = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(0)
@@ -452,7 +436,6 @@ pub fn create_pane(
     content_drop_overlay.set_can_target(false);
     content_overlay.add_overlay(&content_drop_overlay);
 
-    // Action icons (right side)
     let actions = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(1)
@@ -485,11 +468,8 @@ pub fn create_pane(
 
     actions.append(&new_term_btn);
     actions.append(&new_browser_btn);
-    // Split right / Split down / Close pane are reachable via keyboard
-    // shortcuts (and `on_split` / `on_close_pane` callbacks), so the
-    // dedicated header icons are intentionally not appended. The buttons are
-    // still constructed and held on `PaneInternals` so `refresh_shortcut_tooltips`
-    // can update them without conditional logic.
+    // Split/close buttons constructed but not appended — keyboard shortcuts reach
+    // them; kept on PaneInternals so refresh_shortcut_tooltips stays unconditional.
     let _ = (&split_h_btn, &split_v_btn, &close_btn);
 
     header.append(&tab_overlay);
@@ -580,7 +560,6 @@ pub fn create_pane(
     outer
 }
 
-/// Cycle tabs in the focused pane. `delta`: 1 = next, -1 = prev.
 pub fn cycle_tab_in_pane(pane_widget: &gtk::Widget, delta: i32) {
     let outer = pane_widget.downcast_ref::<gtk::Box>();
     let outer = match outer {
@@ -684,10 +663,6 @@ pub fn terminal_handle_for_surface(
     fallback
 }
 
-// ---------------------------------------------------------------------------
-// Internal tab state
-// ---------------------------------------------------------------------------
-
 #[derive(Clone)]
 enum TabKind {
     Terminal { state: TerminalTabState },
@@ -736,24 +711,14 @@ struct TabEntry {
     content: gtk::Widget,
     custom_name: Option<String>,
     pinned: bool,
-    /// Shell command to run on next limux launch when this tab is pinned.
-    /// `None` = restore as a normal shell. Set via the tab context menu.
     pin_command: Option<String>,
-    /// Transient (not persisted): whether the user has Run the pin_command in
-    /// this tab. Drives the icon color and the middle-click toggle direction.
-    /// Reset to false on every limux start; we don't track the actual process.
+    /// Transient (not persisted): user has Run the pin_command. Reset on every
+    /// limux start; we don't track the actual process.
     command_active: bool,
-    /// Optional tab accent color as `#RRGGBB`, set via right-click → Color.
-    /// Persisted in `TabState::custom_color`. Visual is applied via
-    /// `color_provider` below.
     custom_color: Option<String>,
-    /// Per-tab CssProvider attached to `tab_button.style_context()`. Created
-    /// lazily on first color set so empty providers aren't wasted on the
-    /// common (uncolored) case.
+    /// Lazily created on first color set so empty providers aren't wasted.
     color_provider: Option<gtk::CssProvider>,
-    /// Whether the workspace ON toggle should fan out to this tab's
-    /// `pin_command`. Persisted in `TabState::start_by_default`. The OFF
-    /// toggle ignores this and stops every pinned-command tab.
+    /// Workspace ON toggle skips tabs with this false; OFF stops every pinned-command tab regardless.
     start_by_default: bool,
     kind: TabKind,
 }
@@ -763,7 +728,6 @@ struct TabState {
     active_tab: Option<String>,
 }
 
-/// Shared internals stored on the pane outer Box for external access.
 pub struct PaneInternals {
     pane_id: u32,
     tab_state: Rc<std::cell::RefCell<TabState>>,
@@ -791,10 +755,6 @@ fn next_tab_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-// ---------------------------------------------------------------------------
-// Icon button helper
-// ---------------------------------------------------------------------------
-
 fn icon_button(icon_name: &str, tooltip: &str) -> gtk::Button {
     let btn = gtk::Button::builder()
         .icon_name(icon_name)
@@ -815,8 +775,6 @@ fn pane_action_tooltip(
         .unwrap_or_else(|| base.to_string())
 }
 
-/// Create a split-pane icon button with two rectangles separated by a divider.
-/// Horizontal = left|right panes, Vertical = top/bottom panes.
 #[allow(dead_code)]
 fn split_icon_button(orientation: gtk::Orientation, tooltip: &str) -> gtk::Button {
     let icon = gtk::Box::new(orientation, 1);
@@ -842,28 +800,16 @@ fn split_icon_button(orientation: gtk::Orientation, tooltip: &str) -> gtk::Butto
     btn
 }
 
-// ---------------------------------------------------------------------------
-// Tab creation
-// ---------------------------------------------------------------------------
-
 struct TerminalTabOptions<'a> {
     id: Option<&'a str>,
     custom_name: Option<&'a str>,
     pinned: bool,
     cwd: Option<&'a str>,
-    /// Transient: shell command to run on this surface instead of the default
-    /// shell. Set when restoring a Claude / Codex tab from the sidecar, or
-    /// when the user pinned the tab with a command (in which case
-    /// `pin_command` below is also set to the same value so it persists).
+    /// Transient one-shot command for this surface (sidecar resume or pinned-cmd run).
     command: Option<String>,
-    /// Persistent: command saved with the tab via "Pin with command…", to be
-    /// re-applied on every restore. Stored on the TabEntry and round-trips
-    /// through session.json.
+    /// Persistent pinned command, round-trips through session.json.
     pin_command: Option<String>,
-    /// Last process-emitted title (OSC) seen at save time. Seeds the tab label
-    /// on restore so unvisited tabs show their real names without needing to
-    /// be clicked first. Live `on_title_changed` overwrites it once the
-    /// surface realizes and the process emits a fresh title.
+    /// Last OSC title seen at save time — seeds the label so unvisited tabs show real names.
     last_title: Option<&'a str>,
     custom_color: Option<&'a str>,
     start_by_default: bool,
@@ -905,19 +851,13 @@ fn restore_tabs_from_state(
     for saved_tab in &saved_state.tabs {
         match &saved_tab.content {
             TabContentState::Terminal { cwd } => {
-                // pin_command is preserved on the restored tab but NOT auto-run
-                // — restoration brings the tab back at a fresh shell prompt.
-                // The user starts the command via Right-click → Run on the tab,
-                // or via the workspace's ON/OFF toggle (which fans Run out to
-                // every pinned-command tab in the workspace).
+                // pin_command is preserved but NOT auto-run — user starts via Right-click Run or workspace toggle.
                 let pin_command = if saved_tab.pinned {
                     saved_tab.pin_command.clone()
                 } else {
                     None
                 };
-                // The Claude / Codex sidecar resume still runs on restore —
-                // but only when the user did NOT explicitly pin a command for
-                // this tab. A pin_command means the user wants manual control.
+                // Sidecar resume skipped when a pin_command is set — user wants manual control.
                 let resume = if pin_command.is_none() {
                     limux_tab_sidecar::lookup_resume(saved_tab.id.as_str())
                 } else {
@@ -970,7 +910,6 @@ fn restore_tabs_from_state(
                     }),
                 },
             ),
-            // Settings now open in a transient dialog rather than a persisted tab.
             TabContentState::Settings {} => {}
         }
     }
@@ -1054,17 +993,12 @@ fn make_terminal_callbacks(
                 title.to_string()
             };
             if title_label.label().as_str() == display {
-                // Already showing this title — skip the state-changed ping so
-                // we don't spam request_session_save with no-op events.
+                // Skip no-op state-changed ping to avoid spamming request_session_save.
                 return;
             }
             title_label.set_label(&display);
-            // Tell the window layer the tab label changed so the sidebar's
-            // session-row titles (which read pane::tab_title) get re-rendered
-            // on the next idle. Without this poke, the rows would stay frozen
-            // at whatever label was set the last time something else triggered
-            // a save (e.g. a Stop hook), even though claude/codex update the
-            // OSC title mid-session.
+            // Poke window layer so sidebar session-row titles re-render; without this
+            // they stay frozen at the last save-triggered label.
             (callbacks_for_title.on_state_changed)();
         }),
         on_pwd_changed: Box::new(move |pwd: &str| {
@@ -1101,8 +1035,7 @@ fn make_terminal_callbacks(
             });
         }),
         on_command_finished: Box::new(move || {
-            // Only meaningful for tabs with a saved pin_command. For all
-            // others this is a no-op (the helper checks).
+            // No-op for tabs without pin_command (helper checks).
             let tab_state = tab_state_for_cmd_finished.clone();
             let tab_id = tid_for_cmd_finished.clone();
             glib::idle_add_local_once(move || {
@@ -1110,8 +1043,7 @@ fn make_terminal_callbacks(
             });
         }),
         on_user_enter: Box::new(move || {
-            // Optimistic ON: any plain Enter in a pin-command tab flips the
-            // icon green. Pairs with on_command_finished to flip back grey.
+            // Optimistic ON: plain Enter in a pin-command tab flips icon green.
             let tab_state = tab_state_for_user_enter.clone();
             let tab_id = tid_for_user_enter.clone();
             glib::idle_add_local_once(move || {
@@ -1233,8 +1165,7 @@ fn add_terminal_tab_inner(
     if let Some(custom_name) = options.as_ref().and_then(|value| value.custom_name) {
         title_label.set_label(custom_name);
     } else if let Some(last_title) = options.as_ref().and_then(|value| value.last_title) {
-        // Seed the label with the previously-shown title so unvisited tabs
-        // don't read "Terminal" until the user clicks them.
+        // Seed label so unvisited tabs don't read "Terminal" until clicked.
         title_label.set_label(last_title);
     }
     if options.as_ref().map(|value| value.pinned).unwrap_or(false) {
@@ -1438,7 +1369,6 @@ fn add_keybind_editor_tab_inner(internals: &Rc<PaneInternals>, input: KeybindsTa
     }
 }
 
-// Public wrappers for keyboard shortcut use
 #[allow(dead_code)]
 pub fn add_terminal_tab_to_pane(pane_widget: &gtk::Widget) {
     if let Some(internals) = find_pane_internals(pane_widget) {
@@ -1447,8 +1377,6 @@ pub fn add_terminal_tab_to_pane(pane_widget: &gtk::Widget) {
     }
 }
 
-/// Add a terminal tab that runs the given shell command instead of the default
-/// shell. Used by the sidebar "resume Claude" button.
 pub fn add_terminal_tab_to_pane_with_command(pane_widget: &gtk::Widget, command: String) {
     if let Some(internals) = find_pane_internals(pane_widget) {
         let dir = internals.working_directory.borrow().clone();
@@ -1576,11 +1504,8 @@ pub fn snapshot_pane_state(pane_widget: &gtk::Widget) -> Option<PaneState> {
                 },
                 TabKind::Keybinds => TabContentState::Keybinds {},
             };
-            // Persist the live label only for terminal tabs — browser tabs
-            // derive their title from the page's <title>, which we don't want
-            // to seed from a saved value, and keybinds tabs have a fixed name.
-            // Skip saving when there's a custom_name (it's already persisted)
-            // or when the label is still the default "Terminal".
+            // Only persist live label for terminal tabs without custom_name and
+            // past the default "Terminal" placeholder.
             let last_title = if matches!(entry.kind, TabKind::Terminal { .. })
                 && entry.custom_name.is_none()
             {
@@ -1611,13 +1536,6 @@ pub fn snapshot_pane_state(pane_widget: &gtk::Widget) -> Option<PaneState> {
     })
 }
 
-/// True if any terminal tab in the subtree rooted at `root` has a saved
-/// `pin_command`. Walks the split tree (Paned/Box) and inspects each pane's
-/// tab list. Used by the sidebar to decide whether to show the Claude/Codex
-/// icons or the workspace power toggle.
-/// Walk the split tree under `root`, find the pane that owns `tab_id`, and
-/// activate that tab (switches the visible tab in its pane and focuses its
-/// surface). Returns true if the tab was found and activated.
 pub fn focus_tab_in_workspace(root: &gtk::Widget, tab_id: &str) -> bool {
     let mut activated = false;
     walk_panes(root, &mut |internals| {
@@ -1642,8 +1560,6 @@ pub fn focus_tab_in_workspace(root: &gtk::Widget, tab_id: &str) -> bool {
     activated
 }
 
-/// Collect every tab id under `root`, walking the split tree's panes. Used by
-/// the sidebar attention-highlight logic to map tab_id → workspace.
 pub fn workspace_tab_ids(root: &gtk::Widget) -> Vec<String> {
     let mut ids = Vec::new();
     walk_panes(root, &mut |internals| {
@@ -1655,18 +1571,13 @@ pub fn workspace_tab_ids(root: &gtk::Widget) -> Vec<String> {
     ids
 }
 
-/// Active tab id of a single pane widget (the tab currently showing inside
-/// it). Returns `None` if the widget isn't a pane or has no tabs.
 pub fn active_tab_id_for_pane(pane_widget: &gtk::Widget) -> Option<String> {
     let internals = find_pane_internals(pane_widget)?;
     let active = internals.tab_state.borrow().active_tab.clone();
     active
 }
 
-/// Collect the currently-active tab id for every pane under `root`. Used by
-/// the sidebar attention-highlight logic: when the user is looking at the
-/// tab the agent ran in, we don't want to flash an "unread" indicator since
-/// they already saw the output.
+/// Active tabs per pane — sidebar suppresses "unread" tint for tabs the user is already viewing.
 pub fn workspace_active_tab_ids(root: &gtk::Widget) -> Vec<String> {
     let mut ids = Vec::new();
     walk_panes(root, &mut |internals| {
@@ -1678,9 +1589,7 @@ pub fn workspace_active_tab_ids(root: &gtk::Widget) -> Vec<String> {
     ids
 }
 
-/// Same as `workspace_tab_ids` but tagged with the owning pane's id, so a
-/// caller (e.g. workspace-merge drag) can reach each source pane by id even
-/// after intermediate widget moves.
+/// Tab ids tagged with owning pane id — survives intermediate widget moves.
 pub fn workspace_tab_locations(root: &gtk::Widget) -> Vec<(u32, String)> {
     let mut out = Vec::new();
     walk_panes(root, &mut |internals| {
@@ -1711,11 +1620,8 @@ pub fn workspace_has_pinned_command(root: &gtk::Widget) -> bool {
     found
 }
 
-/// Set every pinned-command tab beneath `root` to the requested run state.
-/// `next_active=true` runs the saved command in each tab marked
-/// `start_by_default`; `false` interrupts the foreground process in *every*
-/// pinned-command tab regardless of `start_by_default`, so the OFF button is
-/// always a hard stop. Updates the per-tab icon (neutral ↔ green) too.
+/// `next_active=true` runs the saved command in tabs marked `start_by_default`;
+/// `false` interrupts the foreground process in every pinned-command tab (hard stop).
 pub fn set_pinned_commands_active(root: &gtk::Widget, next_active: bool) {
     let mut targets: Vec<(Rc<RefCell<TabState>>, String)> = Vec::new();
     walk_panes(root, &mut |internals| {
@@ -1735,8 +1641,6 @@ pub fn set_pinned_commands_active(root: &gtk::Widget, next_active: bool) {
     }
 }
 
-/// DFS over the split tree under `widget`, calling `visit(internals)` on every
-/// leaf pane. Stops early if `visit` returns false. Skips non-Box subtrees.
 fn walk_panes(widget: &gtk::Widget, visit: &mut dyn FnMut(&Rc<PaneInternals>) -> bool) -> bool {
     if let Some(internals) = find_pane_internals(widget) {
         return visit(&internals);
@@ -1777,18 +1681,14 @@ pub fn is_pane_widget(widget: &gtk::Widget) -> bool {
 }
 
 pub fn tab_title(pane_widget: &gtk::Widget, tab_id: &str) -> Option<String> {
-    // Walk every pane under `pane_widget` (a workspace root may be a split
-    // container, or just a wrapper before the first pane). The previous
-    // single-pane lookup via `find_pane_internals` worked only when
-    // `pane_widget` itself was a leaf pane Box — siblings under splits
-    // returned None, which made the sidebar's session-row titles fall back
-    // to the cwd basename for every tab outside the first pane.
+    // Must walk the split tree, not just the root pane — single-pane lookup misses
+    // siblings under splits and makes sidebar titles fall back to cwd basename.
     let mut found: Option<String> = None;
     walk_panes(pane_widget, &mut |internals| {
         let tab_state = internals.tab_state.borrow();
         if let Some(entry) = tab_state.tabs.iter().find(|entry| entry.id == tab_id) {
             found = Some(entry.title_label.label().to_string());
-            return false; // stop walking — we found it.
+            return false;
         }
         true
     });
@@ -1868,11 +1768,8 @@ pub fn focused_shortcut_target(pane_widget: &gtk::Widget) -> FocusedShortcutTarg
     target
 }
 
-/// Render the pin/command-pin icon for a tab.
-/// - not pinned                            → empty / hidden
-/// - pinned, no pin_command                → "📌"
-/// - pinned with pin_command, command off  → "⏻" (neutral)
-/// - pinned with pin_command, command on   → "⏻" (green via .active class)
+/// Render pin icon: hidden / "⏻" neutral (cmd off) / "⏻" green (cmd active).
+/// Plain pinned tabs show no glyph — missing close button is the cue.
 fn apply_pin_visuals(
     tab_button: &gtk::Box,
     pinned: bool,
@@ -1899,11 +1796,6 @@ fn apply_pin_visuals(
     else {
         return;
     };
-    // Plain pinned tabs no longer show the 📌 — the missing close button is
-    // already an unambiguous "this is pinned" cue, and dropping the emoji
-    // gives the title more room. Only the pin-with-command ⏻ icon survives,
-    // because it carries running/stopped state we can't represent any other
-    // way.
     if !pinned || !has_command {
         pin_icon.set_label("");
         pin_icon.set_visible(false);
@@ -1921,7 +1813,6 @@ fn apply_pin_visuals(
     }
 }
 
-/// Convenience wrapper for callers that have a `&TabEntry`.
 fn apply_tab_pin_visuals(entry: &TabEntry) {
     apply_pin_visuals(
         &entry.tab_button,
@@ -1931,11 +1822,8 @@ fn apply_tab_pin_visuals(entry: &TabEntry) {
     );
 }
 
-/// Push the tab's `custom_color` through to its dedicated CssProvider on the
-/// tab button. Lazily creates the provider on first use; subsequent calls just
-/// rewrite its data (clearing it when the color is cleared). Uses USER
-/// priority so it wins against the global `.limux-tab*` rules.
-#[allow(deprecated)] // Widget::style_context is the only stable per-widget hook in GTK4
+/// USER priority so the per-tab provider beats global `.limux-tab*` rules.
+#[allow(deprecated)] // style_context is the only stable per-widget hook in GTK4
 fn apply_tab_color_visual(entry: &mut TabEntry) {
     if entry.color_provider.is_none() {
         let p = gtk::CssProvider::new();
@@ -1949,10 +1837,7 @@ fn apply_tab_color_visual(entry: &mut TabEntry) {
 
     if let Some(color) = entry.custom_color.as_deref() {
         let safe = crate::css::sanitize_css_color(color);
-        // Inactive: low alpha so the color reads as an accent without drowning
-        // out the label. Active and hover bump alpha so the user sees the
-        // current/hovered tab clearly. The :hover rule sits last so it wins
-        // over the inactive base when both apply.
+        // :hover rule must sit last so it wins over the inactive base.
         let css = format!(
             "box {{ background: alpha({c}, 0.18); }}\n\
              box.limux-tab-active {{ background: alpha({c}, 0.40); }}\n\
@@ -1966,8 +1851,6 @@ fn apply_tab_color_visual(entry: &mut TabEntry) {
     }
 }
 
-/// Apply the saved color from the entry on first creation (used by
-/// `add_*_tab_inner` and the restore path). A no-op when no color is set.
 fn apply_initial_tab_color(tab_state: &Rc<RefCell<TabState>>, tab_id: &str) {
     let mut ts = tab_state.borrow_mut();
     if let Some(entry) = ts.tabs.iter_mut().find(|e| e.id == tab_id) {
@@ -1977,8 +1860,6 @@ fn apply_initial_tab_color(tab_state: &Rc<RefCell<TabState>>, tab_id: &str) {
     }
 }
 
-/// Set or clear the custom color for a tab, refresh the visual, and persist
-/// the change.
 fn set_tab_color(
     tab_state: &Rc<RefCell<TabState>>,
     tab_id: &str,
@@ -1995,8 +1876,6 @@ fn set_tab_color(
     (callbacks.on_state_changed)();
 }
 
-/// Popover with the same 16-color palette workspaces use, plus a "None" button
-/// to clear. Anchored under the tab's right-click menu's "Color" button.
 fn show_tab_color_picker(
     anchor: &gtk::Widget,
     tab_state: &Rc<RefCell<TabState>>,
@@ -2063,9 +1942,7 @@ fn show_tab_color_picker(
     popover.popup();
 }
 
-/// Visual-only flip of `command_active=true` — no shell I/O. Called from the
-/// key handler when the user types plain Enter in a pin-command tab, on the
-/// assumption that whatever was at the prompt is now running.
+/// Visual-only flip — no shell I/O. Triggered by plain Enter optimistically.
 fn set_tab_command_active_visual(tab_state: &Rc<RefCell<TabState>>, tab_id: &str) {
     let mut ts = tab_state.borrow_mut();
     if let Some(entry) = ts.tabs.iter_mut().find(|e| e.id == tab_id) {
@@ -2076,10 +1953,7 @@ fn set_tab_command_active_visual(tab_state: &Rc<RefCell<TabState>>, tab_id: &str
     }
 }
 
-/// Visual-only flip of `command_active=false` — no Ctrl+C, no shell input.
-/// Called when shell-integration tells us a command finished on its own
-/// (clean exit, error exit, user typed Ctrl+C inside the terminal). Lets the
-/// icon track reality without us re-killing something that's already done.
+/// Visual-only flip — no Ctrl+C. Driven by shell-integration command-finished signal.
 fn clear_tab_command_active_visual(tab_state: &Rc<RefCell<TabState>>, tab_id: &str) {
     let mut ts = tab_state.borrow_mut();
     if let Some(entry) = ts.tabs.iter_mut().find(|e| e.id == tab_id) {
@@ -2090,10 +1964,7 @@ fn clear_tab_command_active_visual(tab_state: &Rc<RefCell<TabState>>, tab_id: &s
     }
 }
 
-/// Toggle the saved-command "running" state for a tab. If the tab has no
-/// pin_command this is a no-op. When `next_active=true` the saved command is
-/// typed into the pty and submitted; when false, Ctrl+C is sent to interrupt
-/// whatever's currently running in the foreground.
+/// `next_active=true` submits the saved command to the pty; false sends Ctrl+C.
 fn set_tab_command_active(
     tab_state: &Rc<RefCell<TabState>>,
     tab_id: &str,
@@ -2119,10 +1990,6 @@ fn set_tab_command_active(
         handle.interrupt_foreground();
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tab button (label + close)
-// ---------------------------------------------------------------------------
 
 fn new_tab_title_label(title: &str) -> gtk::Label {
     let label = gtk::Label::builder()
@@ -2212,10 +2079,7 @@ fn build_tab_button_from_label(
     }
     tab_btn.add_controller(right_click);
 
-    // Middle-click (mouse wheel button):
-    //   * tab with saved pin_command → toggle command on/off (Run / Stop)
-    //   * tab pinned without a command → no-op (matches inline ✕ close button)
-    //   * any other tab → close
+    // Middle-click: toggle Run/Stop on pin-cmd tabs, no-op on plain pinned, close otherwise.
     let middle_click = gtk::GestureClick::new();
     middle_click.set_button(2);
     {
@@ -2333,7 +2197,6 @@ fn show_tab_context_menu(tab_btn: &gtk::Box, tab_id: &str, context: &TabContextM
     menu_box.set_margin_start(4);
     menu_box.set_margin_end(4);
 
-    // Rename
     let rename_btn = gtk::Button::with_label("Rename");
     rename_btn.add_css_class("flat");
     {
@@ -2348,7 +2211,6 @@ fn show_tab_context_menu(tab_btn: &gtk::Box, tab_id: &str, context: &TabContextM
         });
     }
 
-    // Pin / Unpin
     let is_pinned = context
         .tab_state
         .borrow()
@@ -2368,9 +2230,7 @@ fn show_tab_context_menu(tab_btn: &gtk::Box, tab_id: &str, context: &TabContextM
             let mut ts = state.borrow_mut();
             if let Some(entry) = ts.find_tab_mut(&tid) {
                 entry.pinned = !entry.pinned;
-                // Unpinning clears any saved pin_command so re-pinning starts
-                // fresh; otherwise stale commands would silently revive on the
-                // next restore.
+                // Unpin clears pin_command so re-pinning starts fresh — otherwise stale commands revive on restore.
                 if !entry.pinned {
                     entry.pin_command = None;
                 }
@@ -2381,7 +2241,6 @@ fn show_tab_context_menu(tab_btn: &gtk::Box, tab_id: &str, context: &TabContextM
         });
     }
 
-    // Run / Stop — only meaningful when the tab has a saved pin_command.
     let (existing_pin_command, terminal_handle): (Option<String>, Option<terminal::TerminalHandle>) = {
         let ts = context.tab_state.borrow();
         match ts.tabs.iter().find(|e| e.id == tab_id) {
@@ -2421,9 +2280,7 @@ fn show_tab_context_menu(tab_btn: &gtk::Box, tab_id: &str, context: &TabContextM
         menu_box.append(&run_btn);
         menu_box.append(&stop_btn);
 
-        // "Start by default" — when checked, the workspace ON toggle starts
-        // this tab's pin_command. Unchecked tabs are skipped on ON, but the
-        // OFF toggle still stops them like every other pinned-command tab.
+        // Workspace ON toggle starts only checked tabs; OFF stops all pinned-cmd tabs.
         let initial_start_by_default = context
             .tab_state
             .borrow()
@@ -2455,7 +2312,6 @@ fn show_tab_context_menu(tab_btn: &gtk::Box, tab_id: &str, context: &TabContextM
         menu_box.append(&start_default_btn);
     }
 
-    // Pin with command… / Edit pin command…
     let pin_cmd_label = if existing_pin_command.is_some() {
         "Edit pin command…"
     } else {
@@ -2485,7 +2341,6 @@ fn show_tab_context_menu(tab_btn: &gtk::Box, tab_id: &str, context: &TabContextM
         });
     }
 
-    // Color
     let color_btn = gtk::Button::with_label("Color");
     color_btn.add_css_class("flat");
     {
@@ -2501,7 +2356,6 @@ fn show_tab_context_menu(tab_btn: &gtk::Box, tab_id: &str, context: &TabContextM
         });
     }
 
-    // Close
     let close_btn = gtk::Button::with_label("Close");
     close_btn.add_css_class("flat");
     {
@@ -2535,7 +2389,6 @@ fn show_tab_context_menu(tab_btn: &gtk::Box, tab_id: &str, context: &TabContextM
     menu.set_parent(tab_btn);
     menu.set_has_arrow(false);
 
-    // Clean up popover when it closes
     menu.connect_closed(move |popover| {
         popover.unparent();
     });
@@ -2551,7 +2404,6 @@ fn show_rename_dialog(
 ) {
     let current_name = label.label().to_string();
 
-    // Replace label with an entry temporarily
     let parent = label.parent().and_then(|p| p.downcast::<gtk::Box>().ok());
     let Some(parent) = parent else {
         return;
@@ -2566,12 +2418,10 @@ fn show_rename_dialog(
     }
 
     label.set_visible(false);
-    // Insert entry before the close button
     parent.insert_child_after(&entry, Some(label));
     entry.grab_focus();
     entry.select_region(0, -1);
 
-    // On activate (Enter) or focus-out, commit rename
     let lbl = label.clone();
     let state = tab_state.clone();
     let tid = tab_id.to_string();
@@ -2625,9 +2475,6 @@ fn show_rename_dialog(
     }
 }
 
-/// Modal dialog for setting/editing the pin_command on a tab. Saves the entered
-/// command (or clears it if blank), pins the tab if it isn't already, and
-/// triggers a session save so the change is persisted before the user can quit.
 fn show_pin_command_dialog(
     anchor: &gtk::Widget,
     tab_state: &Rc<RefCell<TabState>>,
@@ -2714,19 +2561,14 @@ fn show_pin_command_dialog(
             let mut ts = tab_state.borrow_mut();
             if let Some(tab) = ts.find_tab_mut(&tab_id) {
                 tab.pin_command = new_command.clone();
-                // Auto-pin when a command is added so the user doesn't have to
-                // click Pin separately. apply_tab_pin_visuals then renders the
-                // command-pin icon (⏻) instead of the regular 📌.
+                // Auto-pin on command-add so user skips a separate Pin click.
                 if new_command.is_some() {
                     tab.pinned = true;
                 }
                 apply_tab_pin_visuals(tab);
             }
             drop(ts);
-            // Hide context-menu pin/close visuals to mirror the inline state.
-            // apply_tab_pin_visuals already toggled the inline ✕ inside the
-            // tab button; pin_icon and close_button here are the OUTER refs
-            // captured by the dialog before tab_state.borrow_mut().
+            // Sync outer pin_icon/close_button refs captured by the dialog (apply_tab_pin_visuals only updated inline).
             let is_pinned_now = tab_state
                 .borrow()
                 .tabs
@@ -3237,22 +3079,14 @@ fn install_content_drop_target(internals: &Rc<PaneInternals>) {
     });
 }
 
-// ---------------------------------------------------------------------------
-// Tab activation / removal
-// ---------------------------------------------------------------------------
-
 fn activate_tab(
     _tab_strip: &gtk::Box,
     content_stack: &gtk::Stack,
     tab_state: &Rc<RefCell<TabState>>,
     tab_id: &str,
 ) {
-    // Compute everything that needs the tab_state borrow first, then drop it
-    // before touching GTK. set_visible_child_name() can synchronously fire
-    // signals (e.g. a webview's uri-notify on map) whose handlers re-enter
-    // tab_state.borrow() — holding the mutable borrow across that call would
-    // panic with "RefCell already mutably borrowed", which converts to SIGABRT
-    // inside the glib trampoline.
+    // Drop tab_state borrow before set_visible_child_name — it fires sync signals
+    // (e.g. uri-notify) whose handlers re-enter tab_state, causing RefCell panic→SIGABRT.
     let focus_target = {
         let mut ts = tab_state.borrow_mut();
         ts.active_tab = Some(tab_id.to_string());
@@ -3276,9 +3110,7 @@ fn activate_tab(
     }
 
     if let Some(target) = focus_target {
-        // Mouse-initiated tab switches can leave focus on the click target if we
-        // refocus synchronously. Deferring to the next idle tick makes the newly
-        // active surface or webview the final focus owner.
+        // Defer focus to next idle — sync refocus loses to mouse-click target.
         glib::idle_add_local_once(move || {
             target.focus();
         });
@@ -3309,7 +3141,6 @@ fn remove_tab(
         return;
     }
 
-    // Activate neighbor tab
     let new_idx = idx.min(ts.tabs.len() - 1);
     let new_id = ts.tabs[new_idx].id.clone();
     let was_active = ts.active_tab.as_deref() == Some(tab_id);
@@ -3320,10 +3151,6 @@ fn remove_tab(
     }
     (callbacks.on_state_changed)();
 }
-
-// ---------------------------------------------------------------------------
-// Browser widget
-// ---------------------------------------------------------------------------
 
 #[cfg(feature = "webkit")]
 #[derive(Clone)]
@@ -3661,7 +3488,6 @@ fn create_browser_widget(
 ) -> (gtk::Widget, String, BrowserHandles) {
     use webkit6::prelude::*;
 
-    // Use a NetworkSession to avoid sandbox issues
     let network_session = webkit6::NetworkSession::default();
     let web_context = webkit6::WebContext::default();
     let user_content_manager = webkit6::UserContentManager::new();
@@ -3695,7 +3521,6 @@ fn create_browser_widget(
         .vexpand(true)
         .build();
 
-    // Set permissive settings
     if let Some(settings) = webkit6::prelude::WebViewExt::settings(&webview) {
         settings.set_enable_developer_extras(true);
         settings.set_javascript_can_open_windows_automatically(true);
@@ -3820,8 +3645,7 @@ fn create_browser_widget(
         });
     }
 
-    // Load default URL only on the first map. The WebView preserves its
-    // page and history across reparenting (splits), so we must not reload.
+    // Load default URL only on first map — WebView preserves page/history across split reparenting.
     {
         let wv = webview.clone();
         let loaded = std::cell::Cell::new(false);
@@ -3838,7 +3662,6 @@ fn create_browser_widget(
         });
     }
 
-    // Suppress unused variable warnings
     let _ = network_session;
     let _ = web_context;
 

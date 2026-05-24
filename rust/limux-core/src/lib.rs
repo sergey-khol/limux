@@ -1861,7 +1861,7 @@ impl ControlState {
             }
         }
 
-        // Keep only the newest notification, matching app behavior expected by tests.
+        // Keep only the newest notification.
         self.notifications.clear();
 
         let id = self.next_notification_id;

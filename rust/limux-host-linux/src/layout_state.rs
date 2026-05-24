@@ -30,15 +30,12 @@ pub struct SidebarState {
     pub visible: bool,
     #[serde(default = "default_sidebar_width")]
     pub width: i32,
-    /// Pixel height of the bottom "RECENT SESSIONS" section inside the sidebar.
-    /// 0 means "use the section's natural size" — i.e. the user hasn't dragged
-    /// the divider yet. Set when the user drags the inner vertical paned.
+    /// Pixel height of the bottom RECENT SESSIONS section; 0 = natural size
+    /// (user hasn't dragged the inner vertical paned yet).
     #[serde(default)]
     pub recent_sessions_height: i32,
-    /// Pixel height of the entire bottom stack (COMMANDS + RECENT SESSIONS
-    /// together) inside the sidebar. Stable across window resizes thanks to
-    /// `resize_end_child(false)` on the outer paned — only changes when the
-    /// user drags the outer divider. 0 means natural sizing.
+    /// Pixel height of the entire bottom stack (COMMANDS + RECENT SESSIONS).
+    /// Stable across window resizes via `resize_end_child(false)`; 0 = natural.
     #[serde(default, alias = "commands_section_height")]
     pub bottom_stack_height: i32,
 }
@@ -66,12 +63,11 @@ pub struct WorkspaceState {
     pub cwd: Option<String>,
     #[serde(default)]
     pub folder_path: Option<String>,
-    /// Optional accent color (hex like "#3584e4") shown as a 4px left border on
-    /// the sidebar row. None for no accent.
+    /// Hex accent color (e.g. "#3584e4") shown as a 4px left border on the
+    /// sidebar row. None = no accent.
     #[serde(default)]
     pub custom_color: Option<String>,
-    /// Whether the per-workspace session expansion (chevron in the sidebar
-    /// row) is open. Default false — collapsed.
+    /// Whether the per-workspace session expansion chevron is open.
     #[serde(default)]
     pub expanded: bool,
     pub layout: LayoutNodeState,
@@ -115,27 +111,23 @@ pub struct TabState {
     pub custom_name: Option<String>,
     #[serde(default)]
     pub pinned: bool,
-    /// Optional shell command to run on restore. When the tab is pinned with a
-    /// command, limux passes this to ghostty's `command` config field on the
-    /// new surface (which also implies `wait-after-command=true`, so the user
-    /// sees the exit message instead of the tab disappearing).
+    /// Shell command to run on restore for pinned-with-command tabs. Passed to
+    /// ghostty's `command` config (which implies `wait-after-command=true`, so
+    /// the user sees the exit message instead of the tab disappearing).
     #[serde(default)]
     pub pin_command: Option<String>,
-    /// Last process-emitted title (OSC) seen for this tab before save. Used to
-    /// seed the tab label on restore so unvisited tabs show their real names
-    /// immediately instead of "Terminal" until the user clicks them and the
-    /// surface realizes. Overwritten by the live `on_title_changed` callback
-    /// once the process emits a fresh title.
+    /// Last process-emitted OSC title seen before save; seeds the tab label on
+    /// restore so unvisited tabs show real names instead of "Terminal".
+    /// Overwritten by `on_title_changed` once the process emits a fresh title.
     #[serde(default)]
     pub last_title: Option<String>,
-    /// Optional accent color for this tab as `#RRGGBB`, set via right-click →
-    /// Color. Mirrors workspace colors but tints the tab button background.
+    /// `#RRGGBB` accent for this tab (right-click → Color); tints the tab
+    /// button background.
     #[serde(default)]
     pub custom_color: Option<String>,
-    /// Whether the workspace power-on toggle should start this tab's
-    /// `pin_command`. Defaults to `false` — the user opts a tab in via the
-    /// right-click "Start by default" toggle. The workspace OFF button still
-    /// stops every pinned-command tab regardless of this flag.
+    /// Whether the workspace power-on toggle starts this tab's `pin_command`.
+    /// User opts in via right-click "Start by default". The workspace OFF
+    /// button stops every pinned-command tab regardless of this flag.
     #[serde(default)]
     pub start_by_default: bool,
     #[serde(flatten)]
@@ -301,7 +293,7 @@ pub fn save_session_atomic(state: &AppSessionState) -> io::Result<PathBuf> {
 pub fn save_session_atomic_in(dir: &Path, state: &AppSessionState) -> io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let path = canonical_session_path_in(dir);
-    // Write to a sibling temp file first so a crash never leaves a truncated canonical session.
+    // Sibling temp file first: a crash never leaves a truncated canonical session.
     let temp_path = temp_session_path(&path);
     let normalized = normalize_session(state.clone());
     let json = serde_json::to_vec_pretty(&normalized)
@@ -404,8 +396,8 @@ impl AppSessionState {
                     folder_path: workspace.folder_path,
                     custom_color: None,
                     expanded: false,
-                    // Legacy files only knew "workspace exists"; rehydrate a fresh terminal at the
-                    // last known directory instead of pretending process state can be restored.
+                    // Legacy files only knew "workspace exists"; rehydrate a
+                    // fresh terminal at the last known directory.
                     layout: LayoutNodeState::Pane(PaneState {
                         active_tab_id: Some(tab.id.clone()),
                         tabs: vec![tab],

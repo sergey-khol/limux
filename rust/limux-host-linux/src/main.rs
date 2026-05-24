@@ -21,7 +21,6 @@ use std::path::{Path, PathBuf};
 const APP_ID: &str = "dev.limux.linux";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Append a value to an environment variable (comma-separated), or set it.
 fn append_env(key: &str, value: &str) {
     match std::env::var(key) {
         Ok(existing) if !existing.is_empty() => {
@@ -126,30 +125,27 @@ fn set_ghostty_runtime_env() {
 }
 
 fn main() {
-    // Handle --version flag
     if std::env::args().any(|a| a == "--version" || a == "-v") {
         println!("Limux {VERSION}");
         return;
     }
 
-    // Ghostty requires desktop OpenGL, not GLES. Must disable GLES before
-    // GTK initializes, otherwise GDK may select a GLES context.
-    // This matches what Ghostty's own GTK apprt does in setGtkEnv().
+    // Ghostty requires desktop OpenGL, not GLES — disable GLES before GTK
+    // initializes or GDK may select a GLES context (mirrors Ghostty's setGtkEnv).
     append_env("GDK_DISABLE", "gles-api,vulkan");
     append_env("GDK_DEBUG", "gl-disable-gles,vulkan-disable");
 
-    // Embedded Ghostty needs a resources directory to resolve named themes,
-    // terminfo, and shell integration. Prefer Limux-bundled resources but
-    // fall back to common system Ghostty install locations.
+    // Embedded Ghostty needs a resources dir for themes, terminfo, and shell
+    // integration; prefer bundled, fall back to system install locations.
     set_ghostty_runtime_env();
 
-    // WebKitGTK's bubblewrap sandbox requires unprivileged user namespaces,
-    // which may not be available. Disable it to prevent crashes on launch.
+    // WebKitGTK's bubblewrap sandbox needs unprivileged user namespaces which
+    // may not be available; disable to prevent crashes on launch.
     if std::env::var("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS").is_err() {
         std::env::set_var("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS", "1");
     }
 
-    // Initialize Ghostty before GTK app starts
+    // Initialize Ghostty before the GTK app starts.
     terminal::init_ghostty();
 
     let app = adw::Application::builder()
