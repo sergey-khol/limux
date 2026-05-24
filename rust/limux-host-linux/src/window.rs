@@ -654,12 +654,18 @@ pub fn build_window(app: &adw::Application) {
     commands_section.add_css_class("limux-recent-section");
     commands_section.set_visible(false);
 
+    let commands_title_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .build();
+    commands_title_row.add_css_class("limux-recent-title-row");
     let commands_title = gtk::Label::builder()
         .label("COMMANDS")
         .xalign(0.0)
+        .hexpand(true)
         .build();
     commands_title.add_css_class("limux-recent-title");
-    commands_section.append(&commands_title);
+    commands_title_row.append(&commands_title);
+    commands_section.append(&commands_title_row);
 
     let commands_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
