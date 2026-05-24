@@ -314,12 +314,12 @@ pub(crate) fn request_session_save(state: &State) {
                 };
                 if should_save {
                     save_session_now(&state);
-                    // Layout/tab changes may have added or closed agent tabs;
-                    // the sidecar FS watcher doesn't fire on tab close, so we
-                    // refresh per-workspace session expansions here. Cheap
-                    // (O(workspaces*tabs) small json reads) and naturally
-                    // batched onto idle alongside the save.
+                    // Layout/tab changes may have added or closed agent tabs
+                    // and may have shifted the active tab — refresh both
+                    // panels so the "active session" highlight and any
+                    // open/close changes show up.
                     refresh_workspace_sessions(&state);
+                    refresh_recent_sessions_section(&state);
                 }
             });
         }
@@ -1393,6 +1393,12 @@ fn refresh_recent_sessions_section(state: &State) {
         }
     }
 
+    // The single tab the user is currently looking at — the active tab inside
+    // the focused pane of the focused workspace. Used below to paint the
+    // "active" highlight on exactly one row in total across both panels.
+    let active_tab: Option<String> = find_focused_pane(state)
+        .and_then(|(_ws_id, pane_widget)| pane::active_tab_id_for_pane(&pane_widget));
+
     // Rewrite each session's title to the live tab name and, in parallel,
     // collect the workspace + tab colors so the row can render them as left-
     // edge accent bars (no longer painted onto the title text — that stacked
@@ -1450,6 +1456,7 @@ fn refresh_recent_sessions_section(state: &State) {
         let age = format_session_age(now, session.last_activity);
         let is_unread = unread.contains(&session.tab_id);
         let is_working = working.contains(&session.tab_id);
+        let is_active = active_tab.as_deref() == Some(session.tab_id.as_str());
         rows.append(&build_recent_session_row(
             state,
             &session,
@@ -1460,6 +1467,7 @@ fn refresh_recent_sessions_section(state: &State) {
             true,
             ws_name.as_deref(),
             Some(&age),
+            is_active,
         ));
     }
     section.set_visible(true);
@@ -1568,6 +1576,19 @@ fn pick_best_live_owner(
             Some(best.map(|(i, _)| i).unwrap_or(claimants[0].0))
         }
     }
+}
+
+/// Active tab of the focused pane of the focused workspace, but only when
+/// `snapshot_root` is that same workspace's root widget. Used by
+/// `refresh_workspace_sessions` to confine the "active session" highlight to
+/// the single tab the user is currently viewing.
+fn focused_workspace_active_tab(state: &State, snapshot_root: &gtk::Widget) -> Option<String> {
+    let (_ws_id, pane_widget) = find_focused_pane(state)?;
+    let focused_ws_root = state.borrow().active_workspace()?.root.clone();
+    if &focused_ws_root != snapshot_root {
+        return None;
+    }
+    pane::active_tab_id_for_pane(&pane_widget)
 }
 
 fn refresh_workspace_sessions(state: &State) {
@@ -1702,17 +1723,15 @@ fn refresh_workspace_sessions(state: &State) {
             continue;
         }
         let now = std::time::SystemTime::now();
+        // Only the tab in the focused pane of the focused workspace should
+        // light up; per-workspace expander is a candidate only when this
+        // snapshot is the active workspace.
+        let active_tab: Option<String> = focused_workspace_active_tab(state, &snap.root);
         for row in rows {
             let is_unread = unread.contains(&row.tab_id);
-            // ws_color is implicit (these rows live under the workspace's
-            // expander); only the per-tab accent — when set — surfaces on the
-            // row's single left-edge bar. The inner-stripe slot is not
-            // reserved here, so all rows in this section share the narrower
-            // gutter and align with each other. ws_name stays None for the
-            // same reason — but we still surface the relative age on the
-            // right so the user can scan recency without expanding more rows.
             let tab_color = pane::tab_color(&snap.root, &row.tab_id);
             let is_working = working.contains(&row.tab_id);
+            let is_active = active_tab.as_deref() == Some(row.tab_id.as_str());
             let age = format_session_age(now, row.last_activity);
             let btn = build_recent_session_row(
                 state,
@@ -1724,6 +1743,7 @@ fn refresh_workspace_sessions(state: &State) {
                 false,
                 None,
                 Some(&age),
+                is_active,
             );
             // Mark the workspace-expander rows so their right edge can be
             // styled separately — they have no workspace tag on the right,
@@ -1748,6 +1768,7 @@ fn build_recent_session_row(
     reserve_inner_slot: bool,
     workspace_name: Option<&str>,
     age_text: Option<&str>,
+    active: bool,
 ) -> gtk::Button {
     let row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -1854,6 +1875,9 @@ fn build_recent_session_row(
     if working {
         button.add_css_class(WORKING_CSS_CLASS);
     }
+    if active {
+        button.add_css_class("limux-recent-row-active");
+    }
 
     let state_weak = Rc::downgrade(state);
     let tab_id = session.tab_id.clone();
@@ -1928,6 +1952,14 @@ fn navigate_to_tab(state: &State, tab_id: &str) {
         if let Some(root) = root {
             pane::focus_tab_in_workspace(&root, tab_id);
         }
+        // Repaint the "active session" highlight on the next idle so the
+        // keyboard focus deferred from `activate_tab` has time to land on
+        // the new pane (find_focused_pane reads the GTK focus chain).
+        let state_for_refresh = state.clone();
+        glib::idle_add_local_once(move || {
+            refresh_workspace_sessions(&state_for_refresh);
+            refresh_recent_sessions_section(&state_for_refresh);
+        });
         return;
     }
 
@@ -5270,6 +5302,11 @@ fn split_focused_pane(state: &State, orientation: gtk::Orientation) {
 fn cycle_focused_pane_tab(state: &State, delta: i32) {
     if let Some((_ws_id, pane_widget)) = find_focused_pane(state) {
         pane::cycle_tab_in_pane(&pane_widget, delta);
+        let state_for_refresh = state.clone();
+        glib::idle_add_local_once(move || {
+            refresh_workspace_sessions(&state_for_refresh);
+            refresh_recent_sessions_section(&state_for_refresh);
+        });
     }
 }
 

@@ -1655,6 +1655,14 @@ pub fn workspace_tab_ids(root: &gtk::Widget) -> Vec<String> {
     ids
 }
 
+/// Active tab id of a single pane widget (the tab currently showing inside
+/// it). Returns `None` if the widget isn't a pane or has no tabs.
+pub fn active_tab_id_for_pane(pane_widget: &gtk::Widget) -> Option<String> {
+    let internals = find_pane_internals(pane_widget)?;
+    let active = internals.tab_state.borrow().active_tab.clone();
+    active
+}
+
 /// Collect the currently-active tab id for every pane under `root`. Used by
 /// the sidebar attention-highlight logic: when the user is looking at the
 /// tab the agent ran in, we don't want to flash an "unread" indicator since

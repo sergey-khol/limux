@@ -98,14 +98,15 @@ pub(crate) const BASE_CSS: &str = r#"
     border-radius: 6px;
     margin: 2px 0px 2px 1px;
 }
-.limux-sidebar listbox > row {
-    padding-right: 0;
-}
+/* The default ListBoxRow theme padding stays — that's what makes the
+ * selected-row background look like a framed card rather than a solid
+ * full-width block. Compensating margin on top-strip / path / notify is
+ * smaller to match (only `.limux-sidebar-row-box`'s padding-right was zeroed). */
 .limux-ws-top-row,
 .limux-ws-path,
 .limux-notify-msg,
 .limux-notify-msg-unread {
-    margin-right: 7px;
+    margin-right: 4px;
 }
 .limux-ws-name {
     color: alpha(@window_fg_color, 0.72);
@@ -394,6 +395,16 @@ row:selected .limux-ws-idea-btn image,
 .limux-ws-sessions {
     margin-left: 2px;
     margin-top: 2px;
+}
+/* The currently-active tab within its pane — highlighted so the user can tell
+ * which session their keyboard focus / terminal output is going into when
+ * multiple sessions sit under one workspace. Brighter than hover so it reads
+ * as state, not transient pointer feedback. */
+.limux-recent-row.limux-recent-row-active {
+    background-color: alpha(@window_fg_color, 0.18);
+}
+.limux-recent-row.limux-recent-row-active .limux-recent-row-title {
+    color: @window_fg_color;
 }
 "#;
 
