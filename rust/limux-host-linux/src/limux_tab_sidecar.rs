@@ -38,6 +38,30 @@ struct Sidecar {
     /// agent-running tint; orthogonal to `attention` (blue unread badge).
     #[serde(default)]
     state: Option<String>,
+    /// Pre-seeded by limux when "Fork Session" spawns a new tab, BEFORE the
+    /// child agent process has produced its real session id. SessionStart
+    /// for `claude --resume X --fork-session` fires with the parent's id
+    /// (no second event when the fork commits), so without this placeholder
+    /// the fork would dedupe with the parent in Recent Sessions and stay
+    /// invisible until the first `UserPromptSubmit`. `parent_session_id`
+    /// lets us still resume-as-fork across a limux restart in that window.
+    #[serde(default)]
+    pending_fork: bool,
+    #[serde(default)]
+    parent_session_id: Option<String>,
+}
+
+/// `session_id` placeholder prefix used while `pending_fork == true`. Stays
+/// unique per-tab so dedup in [`recent_sessions`] doesn't collapse the
+/// pending fork into its parent's row.
+const PENDING_SESSION_PREFIX: &str = "pending:";
+
+fn pending_session_id(tab_id: &str) -> String {
+    format!("{PENDING_SESSION_PREFIX}{tab_id}")
+}
+
+fn is_pending_session_id(s: &str) -> bool {
+    s.starts_with(PENDING_SESSION_PREFIX)
 }
 
 /// Per-tab agent state snapshot for sidebar highlighting. One entry per
@@ -69,6 +93,15 @@ pub struct ResumePlan {
     pub cwd: String,
 }
 
+/// Like [`ResumePlan`] but also carries the parent session id + tool so the
+/// caller can pre-seed a pending sidecar for the spawned fork tab.
+pub struct ForkPlan {
+    pub command: String,
+    pub cwd: String,
+    pub tool: String,
+    pub parent_session_id: String,
+}
+
 fn sidecar_dir() -> Option<PathBuf> {
     Some(dirs::home_dir()?.join(".config").join("limux-tabs"))
 }
@@ -80,6 +113,78 @@ pub fn sidecar_dir_path() -> Option<PathBuf> {
 
 fn sidecar_path(tab_id: &str) -> Option<PathBuf> {
     Some(sidecar_dir()?.join(format!("{tab_id}.json")))
+}
+
+/// Format `now` as `YYYY-MM-DDTHH:MM:SSZ`. Matches the hook scripts'
+/// `date -u +%Y-%m-%dT%H:%M:%SZ`, so values written from Rust and bash
+/// compare/parse identically.
+fn now_iso8601_z() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (year, month, day, hour, minute, second) = civil_from_secs(secs);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Inverse of [`days_from_civil`] + clock split, for [`now_iso8601_z`].
+fn civil_from_secs(secs: i64) -> (i32, u32, u32, u32, u32, u32) {
+    let day_count = secs.div_euclid(86400);
+    let tod = secs.rem_euclid(86400) as u32;
+    let hour = tod / 3600;
+    let minute = (tod % 3600) / 60;
+    let second = tod % 60;
+    let z = day_count + 719468;
+    let era = z.div_euclid(146097);
+    let doe = (z - era * 146097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i32 + (era as i32) * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d, hour, minute, second)
+}
+
+/// Pre-seed the sidecar for a new fork tab — called from the "Fork Session"
+/// menu BEFORE the child agent process starts. Lets the new row appear in
+/// Recent Sessions immediately (otherwise SessionStart would write the
+/// parent's session id and the row would dedupe away).
+pub fn seed_pending_fork_sidecar(
+    tab_id: &str,
+    tool: &str,
+    cwd: &str,
+    parent_session_id: &str,
+) {
+    let Some(path) = sidecar_path(tab_id) else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let now = now_iso8601_z();
+    let body = serde_json::json!({
+        "tab_id": tab_id,
+        "tool": tool,
+        "session_id": pending_session_id(tab_id),
+        "transcript_path": "",
+        "cwd": cwd,
+        "started_at": now,
+        "attention_at": now,
+        "last_prompt": null,
+        "state": "idle",
+        "graceful_exit": false,
+        "pending_fork": true,
+        "parent_session_id": parent_session_id,
+    });
+    let Ok(serialized) = serde_json::to_vec_pretty(&body) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &serialized).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
 }
 
 /// Resume plan for tab restore. None if sidecar missing/unparseable,
@@ -100,6 +205,24 @@ pub fn resume_plan_for(tab_id: &str) -> Option<ResumePlan> {
     if sidecar.session_id.is_empty() {
         return None;
     }
+    // Pending fork: the child agent never produced its real session id (e.g.
+    // limux quit before the user submitted a prompt). Re-run the fork
+    // command against the parent so closing/reopening preserves intent.
+    if sidecar.pending_fork && is_pending_session_id(&sidecar.session_id) {
+        let parent = sidecar.parent_session_id.as_deref()?;
+        if parent.is_empty() {
+            return None;
+        }
+        let command = match sidecar.tool.as_str() {
+            "" | "claude" => format!("claude --resume {parent} --fork-session"),
+            "codex" => format!("codex fork {parent}"),
+            _ => return None,
+        };
+        return Some(ResumePlan {
+            command,
+            cwd: sidecar.cwd,
+        });
+    }
     if !sidecar.transcript_path.is_empty()
         && !Path::new(&sidecar.transcript_path).exists()
     {
@@ -117,6 +240,45 @@ pub fn resume_plan_for(tab_id: &str) -> Option<ResumePlan> {
     })
 }
 
+/// Fork plan for the "Fork Session" tab-menu action — branches the agent
+/// session into a fresh thread, leaving the original transcript untouched.
+/// - claude: `claude --resume <id> --fork-session`
+/// - codex:  `codex fork <id>` (codex CLI ≥ ~0.x; see openai/codex#4514)
+/// Returns None if the sidecar is missing, has no session_id, the transcript
+/// is gone, or the tool is unknown.
+pub fn fork_plan_for(tab_id: &str) -> Option<ForkPlan> {
+    let sidecar = read_sidecar(tab_id)?;
+    if sidecar.session_id.is_empty() {
+        return None;
+    }
+    // Don't offer fork on a placeholder sidecar — there's no real session
+    // to branch from yet.
+    if sidecar.pending_fork && is_pending_session_id(&sidecar.session_id) {
+        return None;
+    }
+    if !sidecar.transcript_path.is_empty()
+        && !Path::new(&sidecar.transcript_path).exists()
+    {
+        return None;
+    }
+    let tool = if sidecar.tool.is_empty() {
+        "claude".to_string()
+    } else {
+        sidecar.tool
+    };
+    let command = match tool.as_str() {
+        "claude" => format!("claude --resume {} --fork-session", sidecar.session_id),
+        "codex" => format!("codex fork {}", sidecar.session_id),
+        _ => return None,
+    };
+    Some(ForkPlan {
+        command,
+        cwd: sidecar.cwd,
+        tool,
+        parent_session_id: sidecar.session_id,
+    })
+}
+
 fn read_sidecar(tab_id: &str) -> Option<Sidecar> {
     let path = sidecar_path(tab_id)?;
     let bytes = std::fs::read(&path).ok()?;
@@ -128,7 +290,9 @@ fn read_sidecar(tab_id: &str) -> Option<Sidecar> {
 /// resolution in pane::tab_title and the click handler).
 pub fn session_id_for_tab(tab_id: &str) -> Option<String> {
     let sidecar = read_sidecar(tab_id)?;
-    if sidecar.session_id.is_empty() {
+    if sidecar.session_id.is_empty()
+        || (sidecar.pending_fork && is_pending_session_id(&sidecar.session_id))
+    {
         None
     } else {
         Some(sidecar.session_id)
@@ -152,20 +316,30 @@ pub fn session_for_tab(tab_id: &str) -> Option<RecentSession> {
         .and_then(|p| std::fs::metadata(&p).ok())
         .and_then(|m| m.modified().ok())
         .unwrap_or_else(std::time::SystemTime::now);
-    let title = title_for(&sidecar.cwd, &sidecar.session_id);
-    let description = sidecar
-        .last_prompt
-        .clone()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if sidecar.transcript_path.is_empty()
-                || !Path::new(&sidecar.transcript_path).exists()
-            {
-                String::new()
-            } else {
-                session_description(&sidecar.transcript_path, &tool).unwrap_or_default()
-            }
-        });
+    let is_pending =
+        sidecar.pending_fork && is_pending_session_id(&sidecar.session_id);
+    let title = if is_pending {
+        title_for(&sidecar.cwd, sidecar.parent_session_id.as_deref().unwrap_or(""))
+    } else {
+        title_for(&sidecar.cwd, &sidecar.session_id)
+    };
+    let description = if is_pending {
+        pending_fork_description(sidecar.parent_session_id.as_deref())
+    } else {
+        sidecar
+            .last_prompt
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if sidecar.transcript_path.is_empty()
+                    || !Path::new(&sidecar.transcript_path).exists()
+                {
+                    String::new()
+                } else {
+                    session_description(&sidecar.transcript_path, &tool).unwrap_or_default()
+                }
+            })
+    };
     Some(RecentSession {
         tab_id: tab_id.to_string(),
         tool,
@@ -303,6 +477,11 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
         /// Wins over transcript-parsed description — UserPromptSubmit fires
         /// before claude writes the message to the JSONL.
         last_prompt: Option<String>,
+        /// Forking-from-X placeholder row (no transcript yet). Skips the
+        /// transcript-existence filter and uses parent's id for the
+        /// description fallback.
+        pending_fork: bool,
+        parent_session_id: Option<String>,
     }
     let mut candidates: Vec<Candidate> = Vec::new();
     for entry in entries.flatten() {
@@ -322,6 +501,8 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
         if sidecar.session_id.is_empty() {
             continue;
         }
+        let is_pending = sidecar.pending_fork
+            && is_pending_session_id(&sidecar.session_id);
         let tool = if sidecar.tool.is_empty() {
             "claude".to_string()
         } else {
@@ -357,6 +538,8 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
             last_activity: sidecar_mtime,
             sidecar_mtime,
             last_prompt: sidecar.last_prompt,
+            pending_fork: is_pending,
+            parent_session_id: sidecar.parent_session_id,
         });
     }
 
@@ -407,8 +590,11 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
         }
     }
     // Deleted transcript = unresumable, would only produce dead clicks.
+    // Pending forks have no transcript yet but are still valid placeholder
+    // rows — keep them (clicking still produces a fresh fork command).
     candidates.retain(|c| {
-        !c.transcript_path.is_empty() && Path::new(&c.transcript_path).exists()
+        c.pending_fork
+            || (!c.transcript_path.is_empty() && Path::new(&c.transcript_path).exists())
     });
 
     // Tiebreak on sidecar mtime so when siblings share a transcript, the
@@ -429,15 +615,22 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
     candidates
         .into_iter()
         .map(|c| {
-            let title = title_for(&c.cwd, &c.session_id);
+            let title = if c.pending_fork {
+                title_for(&c.cwd, c.parent_session_id.as_deref().unwrap_or(""))
+            } else {
+                title_for(&c.cwd, &c.session_id)
+            };
             // `last_prompt` is fresher than the transcript: UserPromptSubmit
             // fires before claude appends the message to the JSONL.
-            let description = c
-                .last_prompt
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    session_description(&c.transcript_path, &c.tool).unwrap_or_default()
-                });
+            let description = if c.pending_fork {
+                pending_fork_description(c.parent_session_id.as_deref())
+            } else {
+                c.last_prompt
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        session_description(&c.transcript_path, &c.tool).unwrap_or_default()
+                    })
+            };
             RecentSession {
                 tab_id: c.tab_id,
                 tool: c.tool,
@@ -450,6 +643,14 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
             }
         })
         .collect()
+}
+
+fn pending_fork_description(parent_session_id: Option<&str>) -> String {
+    match parent_session_id {
+        Some(id) if id.len() >= 8 => format!("Forking from {}…", &id[..8]),
+        Some(id) if !id.is_empty() => format!("Forking from {id}…"),
+        _ => "Forking session…".to_string(),
+    }
 }
 
 fn title_for(cwd: &str, session_id: &str) -> String {

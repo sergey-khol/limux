@@ -1398,6 +1398,36 @@ pub fn add_terminal_tab_to_pane_with_command(pane_widget: &gtk::Widget, command:
     }
 }
 
+/// Like [`add_terminal_tab_to_pane_with_command`] but launches in an
+/// explicit cwd — used by "Fork Session" so the forked agent runs in the
+/// original session's working dir, not the pane's current cwd. The
+/// optional `tab_id` lets callers pre-seed a sidecar (so Recent Sessions
+/// has a row to show before the child agent has started writing).
+pub fn add_terminal_tab_to_pane_with_command_and_cwd(
+    pane_widget: &gtk::Widget,
+    command: String,
+    cwd: String,
+    tab_id: Option<String>,
+) {
+    if let Some(internals) = find_pane_internals(pane_widget) {
+        add_terminal_tab_inner(
+            &internals,
+            Some(cwd.as_str()),
+            Some(TerminalTabOptions {
+                id: tab_id.as_deref(),
+                custom_name: None,
+                pinned: false,
+                cwd: Some(cwd.as_str()),
+                command: Some(command),
+                pin_command: None,
+                last_title: None,
+                custom_color: None,
+                start_by_default: false,
+            }),
+        );
+    }
+}
+
 #[allow(dead_code)]
 pub fn add_browser_tab_to_pane(pane_widget: &gtk::Widget) {
     add_browser_tab_to_pane_with_uri(pane_widget, None);
@@ -2356,6 +2386,40 @@ fn show_tab_context_menu(tab_btn: &gtk::Box, tab_id: &str, context: &TabContextM
         });
     }
 
+    // "Fork Session" — only when this tab has an agent sidecar; spawns a
+    // new tab running the per-tool fork command in the session's cwd.
+    // We pre-generate the new tab_id and seed a `pending_fork` sidecar
+    // BEFORE spawning, so the fork row appears in Recent Sessions
+    // immediately — claude's SessionStart fires with the parent's id and
+    // would otherwise dedupe the row away until the first prompt.
+    let fork_plan = limux_tab_sidecar::fork_plan_for(tab_id);
+    let fork_btn = fork_plan.as_ref().map(|_| {
+        let btn = gtk::Button::with_label("Fork Session");
+        btn.add_css_class("flat");
+        btn
+    });
+    if let (Some(btn), Some(plan)) = (fork_btn.as_ref(), fork_plan) {
+        let menu_ref = menu.clone();
+        let pane_outer = context.pane_outer.clone();
+        btn.connect_clicked(move |_| {
+            menu_ref.popdown();
+            let new_tab_id = next_tab_id();
+            limux_tab_sidecar::seed_pending_fork_sidecar(
+                &new_tab_id,
+                &plan.tool,
+                &plan.cwd,
+                &plan.parent_session_id,
+            );
+            let widget: gtk::Widget = pane_outer.clone().upcast();
+            add_terminal_tab_to_pane_with_command_and_cwd(
+                &widget,
+                plan.command.clone(),
+                plan.cwd.clone(),
+                Some(new_tab_id),
+            );
+        });
+    }
+
     let close_btn = gtk::Button::with_label("Close");
     close_btn.add_css_class("flat");
     {
@@ -2384,6 +2448,9 @@ fn show_tab_context_menu(tab_btn: &gtk::Box, tab_id: &str, context: &TabContextM
     menu_box.append(&pin_btn);
     menu_box.append(&pin_cmd_btn);
     menu_box.append(&color_btn);
+    if let Some(btn) = fork_btn.as_ref() {
+        menu_box.append(btn);
+    }
     menu_box.append(&close_btn);
     menu.set_child(Some(&menu_box));
     menu.set_parent(tab_btn);
