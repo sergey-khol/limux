@@ -2976,7 +2976,9 @@ fn apply_workspace_color_to_row(row: &gtk::ListBoxRow, color: Option<&str>) {
         row.add_css_class("limux-ws-row-colored");
         let css = gtk::CssProvider::new();
         let safe = sanitize_css_color(color);
-        css.load_from_data(&format!("row {{ border-left-color: {safe}; }}"));
+        css.load_from_data(&format!(
+            "row {{ background-image: linear-gradient({safe}, {safe}); }}"
+        ));
         row.style_context()
             .add_provider(&css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     } else {

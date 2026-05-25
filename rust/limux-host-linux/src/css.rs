@@ -137,12 +137,21 @@ row:selected .limux-ws-star-btn {
     padding: 0 4px;
     margin: 0;
 }
-/* Workspace accent color: 4px left border, color injected per-row by inline
- * CssProvider overriding border-left-color. */
+/* Workspace accent color: 4px-wide vertical stripe on the left, inset ~3px
+ * from the row's top and bottom edges. Painted via background-image (a
+ * solid-color gradient) so we can shrink it vertically — `border-left` would
+ * have to span the row's full height. The transparent `border-left` is kept
+ * purely to reserve the 4px of layout space the stripe occupies. Color is
+ * injected per-row by inline CssProvider setting `background-image`. */
 .limux-ws-row-colored {
     border-left: 4px solid transparent;
     border-radius: 0;
     padding-left: 0px;
+    background-origin: border-box;
+    background-clip: border-box;
+    background-repeat: no-repeat;
+    background-position: 0 3px;
+    background-size: 4px calc(100% - 6px);
 }
 .limux-sidebar row,
 .limux-recent-section row {
