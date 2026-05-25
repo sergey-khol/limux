@@ -95,7 +95,7 @@ pub(crate) const BASE_CSS: &str = r#"
  * margin-right. */
 .limux-sidebar-row-box {
     padding: 8px 0px 8px 3px;
-    border-radius: 6px;
+    border-radius: 0;
     margin: 2px 0px 2px 1px;
 }
 /* The default ListBoxRow theme padding stays — that's what makes the
@@ -141,7 +141,12 @@ row:selected .limux-ws-star-btn {
  * CssProvider overriding border-left-color. */
 .limux-ws-row-colored {
     border-left: 4px solid transparent;
+    border-radius: 0;
     padding-left: 0px;
+}
+.limux-sidebar row,
+.limux-recent-section row {
+    border-radius: 0;
 }
 .limux-ws-color-swatch {
     min-width: 0;
@@ -191,7 +196,7 @@ row:selected .limux-ws-power-btn:checked {
 .limux-sidebar-row-unread {
     background-color: alpha(@accent_bg_color, 0.16);
     border-left: 3px solid @accent_bg_color;
-    border-radius: 6px;
+    border-radius: 0;
     margin-left: 0;
     margin-right: 0;
 }
@@ -294,7 +299,7 @@ row:selected .limux-ws-path {
 .limux-recent-row {
     background: transparent;
     border: none;
-    border-radius: 6px;
+    border-radius: 0;
     margin: 1px 2px 1px 4px;
     padding: 4px 4px 4px 6px;
     min-height: 0;
@@ -352,12 +357,12 @@ row:selected .limux-ws-path {
 row.limux-ws-attention .limux-ws-top-row,
 .limux-recent-row.limux-ws-attention {
     background-color: rgba(53, 132, 228, 0.16);
-    border-radius: 6px;
+    border-radius: 0;
 }
 row.limux-ws-working .limux-ws-top-row,
 .limux-recent-row.limux-ws-working {
     background-color: rgba(229, 165, 10, 0.18);
-    border-radius: 6px;
+    border-radius: 0;
 }
 row.limux-ws-attention .limux-ws-claude-btn image,
 row.limux-ws-attention .limux-ws-codex-btn image,

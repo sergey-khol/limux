@@ -260,7 +260,7 @@ pub const PANE_CSS: &str = r#"
 .limux-tab {
     background: none;
     border: none;
-    border-radius: 4px 4px 0 0;
+    border-radius: 0;
     padding: 5px 5px 5px 12px;
     color: alpha(@window_fg_color, 0.5);
     min-height: 0;
@@ -282,7 +282,7 @@ pub const PANE_CSS: &str = r#"
 .limux-tab-close {
     background: none;
     border: none;
-    border-radius: 3px;
+    border-radius: 0;
     padding: 1px;
     min-height: 0;
     min-width: 0;
