@@ -956,6 +956,7 @@ fn make_terminal_callbacks(
     term_cwd: &Rc<RefCell<Option<String>>>,
 ) -> TerminalCallbacks {
     let tid_for_title = tab_id.to_string();
+    let tid_for_title_sidecar = tab_id.to_string();
     let title_label = title_label.clone();
     let state_for_title = internals.tab_state.clone();
     let callbacks_for_title = internals.callbacks.clone();
@@ -997,6 +998,9 @@ fn make_terminal_callbacks(
                 return;
             }
             title_label.set_label(&display);
+            // Persist into the sidecar (if one exists for this tab) so the
+            // Recent Sessions row keeps this title after the tab is closed.
+            crate::limux_tab_sidecar::write_last_title(&tid_for_title_sidecar, &display);
             // Poke window layer so sidebar session-row titles re-render; without this
             // they stay frozen at the last save-triggered label.
             (callbacks_for_title.on_state_changed)();
@@ -2513,8 +2517,10 @@ fn show_rename_dialog(
                 lbl.set_label(&new_name);
                 let mut ts = state.borrow_mut();
                 if let Some(tab) = ts.find_tab_mut(&tid) {
-                    tab.custom_name = Some(new_name);
+                    tab.custom_name = Some(new_name.clone());
                 }
+                drop(ts);
+                crate::limux_tab_sidecar::write_last_title(&tid, &new_name);
             }
             lbl.set_visible(true);
             parent.remove(entry);

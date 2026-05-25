@@ -38,6 +38,13 @@ struct Sidecar {
     /// agent-running tint; orthogonal to `attention` (blue unread badge).
     #[serde(default)]
     state: Option<String>,
+    /// Last tab-strip label observed by limux while the tab was open. Written
+    /// from limux (terminal title callback / tab rename / on close), preserved
+    /// across SessionStart sub-events by the capture hooks. Used so a Recent
+    /// Sessions row for a *closed* tab still shows the meaningful title instead
+    /// of falling back to the cwd basename (workspace name).
+    #[serde(default)]
+    last_title: Option<String>,
     /// Pre-seeded by limux when "Fork Session" spawns a new tab, BEFORE the
     /// child agent process has produced its real session id. SessionStart
     /// for `claude --resume X --fork-session` fires with the parent's id
@@ -321,7 +328,13 @@ pub fn session_for_tab(tab_id: &str) -> Option<RecentSession> {
     let title = if is_pending {
         title_for(&sidecar.cwd, sidecar.parent_session_id.as_deref().unwrap_or(""))
     } else {
-        title_for(&sidecar.cwd, &sidecar.session_id)
+        sidecar
+            .last_title
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| title_for(&sidecar.cwd, &sidecar.session_id))
     };
     let description = if is_pending {
         pending_fork_description(sidecar.parent_session_id.as_deref())
@@ -421,6 +434,48 @@ pub fn clear_attention(tab_id: &str) {
     }
 }
 
+/// Persist the tab's current tab-strip label into its sidecar so the Recent
+/// Sessions row keeps that title after the tab is closed (instead of falling
+/// back to the cwd basename). No-op if no sidecar exists yet (terminal has
+/// no agent session) — we never create sidecars from this path, only update.
+pub fn write_last_title(tab_id: &str, title: &str) {
+    let trimmed = title.trim();
+    let Some(path) = sidecar_path(tab_id) else {
+        return;
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return;
+    };
+    let Some(map) = value.as_object_mut() else {
+        return;
+    };
+    let existing = map
+        .get("last_title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if existing == trimmed {
+        return;
+    }
+    if trimmed.is_empty() {
+        map.remove("last_title");
+    } else {
+        map.insert(
+            "last_title".to_string(),
+            serde_json::Value::String(trimmed.to_string()),
+        );
+    }
+    let Ok(serialized) = serde_json::to_vec_pretty(&value) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &serialized).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
 /// `(tab_id, sidecar_mtime)` snapshot — lets the UI detect listing changes
 /// without parsing transcripts.
 pub fn sidecar_snapshot() -> Vec<(String, std::time::SystemTime)> {
@@ -482,6 +537,7 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
         /// description fallback.
         pending_fork: bool,
         parent_session_id: Option<String>,
+        last_title: Option<String>,
     }
     let mut candidates: Vec<Candidate> = Vec::new();
     for entry in entries.flatten() {
@@ -540,6 +596,7 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
             last_prompt: sidecar.last_prompt,
             pending_fork: is_pending,
             parent_session_id: sidecar.parent_session_id,
+            last_title: sidecar.last_title,
         });
     }
 
@@ -618,7 +675,15 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
             let title = if c.pending_fork {
                 title_for(&c.cwd, c.parent_session_id.as_deref().unwrap_or(""))
             } else {
-                title_for(&c.cwd, &c.session_id)
+                // Prefer the persisted last tab-strip label so closed-tab rows
+                // keep the meaningful title (rename / shell-set) instead of
+                // collapsing to the cwd basename = workspace name.
+                c.last_title
+                    .as_deref()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| title_for(&c.cwd, &c.session_id))
             };
             // `last_prompt` is fresher than the transcript: UserPromptSubmit
             // fires before claude appends the message to the JSONL.
