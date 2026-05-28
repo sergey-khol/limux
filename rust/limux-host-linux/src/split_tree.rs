@@ -176,6 +176,13 @@ impl SplitTreeContainer {
         self.tree.borrow().is_leaf()
     }
 
+    /// Probe whether `target` has enough room to bisect along `orientation`
+    /// before mutating the tree. Lets callers fail cleanly instead of
+    /// producing zero-sized GL areas. Upstream `00d485a`.
+    pub(crate) fn can_split(&self, target: &gtk::Widget, orientation: gtk::Orientation) -> bool {
+        pane_has_room_to_split(target, orientation)
+    }
+
     pub(crate) fn split(
         self: &Rc<Self>,
         target: &gtk::Widget,
@@ -183,7 +190,11 @@ impl SplitTreeContainer {
         orientation: gtk::Orientation,
         new_pane_first: bool,
         ratio: f64,
-    ) {
+    ) -> bool {
+        if !pane_has_room_to_split(target, orientation) {
+            return false;
+        }
+
         self.save_focus();
         *self.last_focused.borrow_mut() = Some(new_pane.clone());
 
@@ -220,6 +231,7 @@ impl SplitTreeContainer {
         if replaced {
             self.trigger_rebuild();
         }
+        replaced
     }
 
     pub(crate) fn remove(self: &Rc<Self>, target: &gtk::Widget) -> bool {
@@ -263,14 +275,22 @@ impl SplitTreeContainer {
         self.rebuild_source.replace(Some(source));
     }
 
-    fn do_rebuild(&self) {
+    fn do_rebuild(self: &Rc<Self>) {
         // Pane widgets may still be parented to old (floating) Paneds; GTK4
         // requires unparenting before re-adding to a new container.
         let tree = self.tree.borrow();
-        detach_panes_from_old_tree(&tree);
+        if tree_has_pane_parents(&tree) {
+            detach_panes_from_old_tree(&tree);
+            // The GTK4 unparent above can complete after a frame — retry
+            // on the next idle so we don't append while parents linger.
+            drop(tree);
+            self.schedule_rebuild();
+            return;
+        }
 
         let widget = build_widget_tree(&tree, &self.state);
         self.bin.append(&widget);
+        refresh_terminal_displays_after_rebuild(self.bin.upcast_ref());
 
         // Focus restore goes through the pane helper (panes wrap an inner
         // terminal/browser widget) with a plain grab_focus fallback.
@@ -295,6 +315,18 @@ impl Drop for SplitTreeContainer {
     fn drop(&mut self) {
         if let Some(source) = self.rebuild_source.take() {
             source.remove();
+        }
+    }
+}
+
+/// True if any leaf in the tree still has a live parent — i.e., GTK4
+/// hasn't finished unparenting from the previous rebuild yet. `do_rebuild`
+/// reschedules itself when this is true (upstream `00d485a`).
+fn tree_has_pane_parents(node: &SplitNode) -> bool {
+    match node {
+        SplitNode::Leaf { pane_widget } => pane_widget.parent().is_some(),
+        SplitNode::Split { left, right, .. } => {
+            tree_has_pane_parents(left) || tree_has_pane_parents(right)
         }
     }
 }
@@ -339,6 +371,14 @@ fn build_widget_tree(node: &SplitNode, state: &State) -> gtk::Widget {
                 .hexpand(true)
                 .vexpand(true)
                 .build();
+            // GTK4 default: paned children may shrink below their min size,
+            // collapsing GLArea panes to 0 px during layout. Disable shrink
+            // and allow both sides to resize on parent growth (upstream
+            // `00d485a`).
+            paned.set_shrink_start_child(false);
+            paned.set_shrink_end_child(false);
+            paned.set_resize_start_child(true);
+            paned.set_resize_end_child(true);
 
             let ratio_val = *ratio.borrow();
             update_split_ratio_state(&paned, ratio_val);
@@ -379,6 +419,53 @@ fn build_widget_tree(node: &SplitNode, state: &State) -> gtk::Widget {
             paned.upcast()
         }
     }
+}
+
+fn pane_has_room_to_split(target: &gtk::Widget, orientation: gtk::Orientation) -> bool {
+    let allocation = target.allocation();
+    let size = if orientation == gtk::Orientation::Horizontal {
+        allocation.width()
+    } else {
+        allocation.height()
+    };
+    // Pre-realization the allocation is zero — allow the split (the room
+    // check re-fires after layout via the GLArea size guard).
+    size <= 0 || split_extent_has_room(size, orientation)
+}
+
+fn minimum_split_extent(orientation: gtk::Orientation) -> i32 {
+    if orientation == gtk::Orientation::Horizontal {
+        pane::MIN_PANE_WIDTH
+    } else {
+        pane::MIN_PANE_HEIGHT
+    }
+}
+
+fn split_extent_has_room(size: i32, orientation: gtk::Orientation) -> bool {
+    size >= minimum_split_extent(orientation) * 2
+}
+
+/// Nudge every terminal under the rebuilt root to repaint at its current
+/// allocation. Fires on three timelines because GTK4 settles layout
+/// asynchronously: this idle tick, the next ~16 ms frame, and ~80 ms later
+/// for slow paths. Upstream `00d485a`.
+fn refresh_terminal_displays_after_rebuild(root: &gtk::Widget) {
+    pane::refresh_terminal_displays_in_root(root);
+
+    let idle_root = root.clone();
+    glib::idle_add_local_once(move || {
+        pane::refresh_terminal_displays_in_root(&idle_root);
+    });
+
+    let first_frame_root = root.clone();
+    glib::timeout_add_local_once(std::time::Duration::from_millis(16), move || {
+        pane::refresh_terminal_displays_in_root(&first_frame_root);
+    });
+
+    let settled_root = root.clone();
+    glib::timeout_add_local_once(std::time::Duration::from_millis(80), move || {
+        pane::refresh_terminal_displays_in_root(&settled_root);
+    });
 }
 
 pub(crate) fn build_split_node_from_layout(
