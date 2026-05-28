@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -121,6 +122,13 @@ pub(crate) struct AppState {
     pub(crate) _theme_portal_signal: Option<gio::SignalSubscription>,
     _theme_gnome_settings: Option<gio::Settings>,
     _theme_gnome_signal: Option<glib::SignalHandlerId>,
+    /// Notification id → routing target. Populated when we post a
+    /// `Notify` reply; consumed when the user clicks the toast. Upstream
+    /// `f7c9418`.
+    desktop_notification_routes: HashMap<u32, DesktopNotificationRoute>,
+    _desktop_notification_token_signal: Option<gio::SignalSubscription>,
+    _desktop_notification_action_signal: Option<gio::SignalSubscription>,
+    _desktop_notification_closed_signal: Option<gio::SignalSubscription>,
 }
 
 impl AppState {
@@ -809,6 +817,10 @@ pub fn build_window(app: &adw::Application) {
         _sidecar_monitor: None,
         attention_requested: Cell::new(false),
         _theme_portal_signal: None,
+        desktop_notification_routes: HashMap::new(),
+        _desktop_notification_token_signal: None,
+        _desktop_notification_action_signal: None,
+        _desktop_notification_closed_signal: None,
         _theme_gnome_settings: None,
         _theme_gnome_signal: None,
     }));
@@ -874,6 +886,7 @@ pub fn build_window(app: &adw::Application) {
         system_prefers_dark.clone(),
         portal_color_scheme_preference.clone(),
     );
+    connect_desktop_notification_watch_async(state.clone());
 
     apply_shortcuts_to_application(app, &state.borrow().shortcuts);
 
@@ -1124,11 +1137,22 @@ fn start_attention_watcher(state: &State, window: &adw::ApplicationWindow) {
     }
 
     state.borrow_mut()._sidecar_monitor = Some(monitor);
+
+    // Tick the per-tab session bars so "Last prompt: 5m ago" advances even
+    // when the agent isn't producing sidecar writes. 30 s cadence: coarse
+    // enough to be cheap, fine enough that minute-resolution stays honest.
+    glib::timeout_add_seconds_local(30, move || {
+        crate::pane::refresh_all_session_bars();
+        glib::ControlFlow::Continue
+    });
 }
 
 fn on_sidecar_dir_changed(state: &State, window: &adw::ApplicationWindow) {
     let attention = crate::limux_tab_sidecar::read_attention_entries();
     reconcile_attention_highlight(state, window, attention);
+    // Per-tab bottom bar (last-prompt-time / Fork / Open in IDE) follows the
+    // same dir-monitor signal so it shows fresh state without polling.
+    crate::pane::refresh_all_session_bars();
 
     let snapshot = crate::limux_tab_sidecar::sidecar_snapshot();
     let changed = state.borrow().recent_sessions_snapshot != snapshot;
@@ -4152,6 +4176,75 @@ fn handle_control_command(state: &State, command: ControlCommand) {
             }
             let _ = reply.send(Ok(payload));
         }
+        ControlCommand::CreateNotification {
+            target,
+            title,
+            subtitle,
+            body,
+            source_pane_id,
+            source_tab_id,
+            reply,
+        } => {
+            // Resolve workspace; default to active via WorkspaceTarget::Active.
+            let resolved = {
+                let app_state = state.borrow();
+                workspace_index_for_target(&app_state, &target)
+            };
+            let Some(index) = resolved else {
+                let _ = reply.send(Err(crate::control_bridge::BridgeError::not_found(
+                    "workspace not found",
+                )));
+                return;
+            };
+            let ws_id = state.borrow().workspaces[index].id.clone();
+
+            // title becomes the bold prefix; subtitle + body join with " — "
+            // for the body line so the sidebar row reads as one toast.
+            let combined_body = match (subtitle.is_empty(), body.is_empty()) {
+                (true, true) => String::new(),
+                (true, false) => body.clone(),
+                (false, true) => subtitle.clone(),
+                (false, false) => format!("{subtitle} — {body}"),
+            };
+            let message = workspace_notification_message(&title, &combined_body);
+            let target = DesktopNotificationTarget {
+                workspace_id: ws_id.clone(),
+                pane_id: source_pane_id,
+                tab_id: source_tab_id,
+            };
+            // Suppress the OS toast when the user is already on this
+            // workspace with limux focused — they'll see the sidebar
+            // badge. Without this every `limux-cli notify` from a hook
+            // would beep at you while you're actively reading.
+            let source_focused = {
+                let s = state.borrow();
+                s.window.is_active()
+                    && s.workspaces
+                        .get(s.active_idx)
+                        .map(|ws| ws.id == ws_id)
+                        .unwrap_or(false)
+            };
+            if let Some(request) = mark_workspace_unread_with_message(
+                state,
+                &ws_id,
+                &message,
+                source_focused,
+                target,
+                None,
+            ) {
+                show_desktop_notification(state, request);
+            }
+
+            let payload = serde_json::json!({
+                "ok": true,
+                "workspace_id": ws_id,
+                "workspace_ref": workspace_ref(&ws_id),
+                "title": title,
+                "subtitle": subtitle,
+                "body": body,
+            });
+            let _ = reply.send(Ok(payload));
+        }
     }
 }
 
@@ -4269,6 +4362,7 @@ pub(crate) fn create_pane_for_workspace(
     let state_for_split_with_tab = state.clone();
     let state_for_config = state.clone();
     let ws_id_split_with_tab = ws_id.to_string();
+    let ws_id_for_env = ws_id.to_string();
 
     let callbacks = Rc::new(PaneCallbacks {
         on_split: Box::new(move |pane_widget, orientation| {
@@ -4288,22 +4382,53 @@ pub(crate) fn create_pane_for_workspace(
         on_close_pane: Box::new(move |pane_widget| {
             remove_pane_internal(&state_for_close, &ws_id_close, pane_widget, true);
         }),
-        on_bell: Box::new(move || {
+        on_bell: Box::new(move |source_focused: bool, pane_id: u32, tab_id: &str| {
             // Defer to avoid RefCell conflicts (bell can fire during mutation).
             let state = state_for_bell.clone();
             let ws_id = ws_id_bell.clone();
+            let tab_id = tab_id.to_string();
+            let target = DesktopNotificationTarget {
+                workspace_id: ws_id.clone(),
+                pane_id: Some(pane_id),
+                tab_id: Some(tab_id),
+            };
             glib::idle_add_local_once(move || {
-                mark_workspace_unread(&state, &ws_id);
+                if let Some(request) =
+                    mark_workspace_unread(&state, &ws_id, source_focused, target)
+                {
+                    show_desktop_notification(&state, request);
+                }
             });
         }),
-        on_desktop_notification: Box::new(move |title: &str, body: &str| {
-            let state = state_for_desktop_notification.clone();
-            let ws_id = ws_id_desktop_notification.clone();
-            let message = workspace_notification_message(title, body);
-            glib::idle_add_local_once(move || {
-                mark_workspace_unread_with_message(&state, &ws_id, &message);
-            });
-        }),
+        on_desktop_notification: Box::new(
+            move |title: &str,
+                  body: &str,
+                  source_focused: bool,
+                  pane_id: u32,
+                  tab_id: &str| {
+                let state = state_for_desktop_notification.clone();
+                let ws_id = ws_id_desktop_notification.clone();
+                let tab_id = tab_id.to_string();
+                let target = DesktopNotificationTarget {
+                    workspace_id: ws_id.clone(),
+                    pane_id: Some(pane_id),
+                    tab_id: Some(tab_id),
+                };
+                let message = workspace_notification_message(title, body);
+                glib::idle_add_local_once(move || {
+                    if let Some(request) = mark_workspace_unread_with_message(
+                        &state,
+                        &ws_id,
+                        &message,
+                        source_focused,
+                        target,
+                        None,
+                    ) {
+                        show_desktop_notification(&state, request);
+                    }
+                });
+            },
+        ),
         on_open_browser_here: Box::new(move |pane_widget| {
             pane::add_browser_tab_to_pane(pane_widget);
         }),
@@ -4375,6 +4500,7 @@ pub(crate) fn create_pane_for_workspace(
             let s = state_for_config.borrow();
             s.config.clone()
         }),
+        workspace_for_pane: Box::new(move |_pane_widget| Some(ws_id_for_env.clone())),
     });
 
     pane::create_pane(
@@ -4717,7 +4843,7 @@ fn split_pane(
     pane_widget: &gtk::Widget,
     orientation: gtk::Orientation,
     options: SplitPaneOptions,
-) -> gtk::Widget {
+) -> Option<gtk::Widget> {
     let (shortcuts, wd, container) = {
         let s = state.borrow();
         (
@@ -4732,9 +4858,12 @@ fn split_pane(
                 .map(|ws| ws.split_container.clone()),
         )
     };
-    let Some(container) = container else {
-        return pane_widget.clone();
-    };
+    let container = container?;
+    // Refuse to split when the target can't fit two children at the
+    // minimum pane size — avoids zero-sized GL areas (`00d485a`).
+    if !container.can_split(pane_widget, orientation) {
+        return None;
+    }
 
     let new_pane = create_pane_for_workspace(
         state,
@@ -4747,17 +4876,19 @@ fn split_pane(
 
     // Async widget rebuild: existing GLArea unrealizes then re-realizes on separate ticks
     // to avoid GTK4 GLArea breakage.
-    container.split(
+    if !container.split(
         pane_widget,
         new_pane.clone().upcast(),
         orientation,
         options.new_pane_first,
         layout_state::DEFAULT_SPLIT_RATIO,
-    );
+    ) {
+        return None;
+    }
     if options.persist {
         request_session_save(state);
     }
-    new_pane.upcast()
+    Some(new_pane.upcast())
 }
 
 fn remove_pane(state: &State, ws_id: &str, pane_widget: &gtk::Widget) {
@@ -4799,7 +4930,7 @@ fn handle_split_with_tab(
     if pane::tab_title(source_pane, tab_id).is_none() {
         return;
     }
-    let new_pane = split_pane(
+    let Some(new_pane) = split_pane(
         state,
         ws_id,
         target_pane,
@@ -4810,7 +4941,9 @@ fn handle_split_with_tab(
             new_pane_first,
             persist: false,
         },
-    );
+    ) else {
+        return;
+    };
     if pane::move_tab_to_pane(source_pane, tab_id, &new_pane) {
         request_session_save(state);
     }
@@ -5000,7 +5133,7 @@ fn dispatch_browser_command(state: &State, command: ShortcutCommand) -> bool {
             let Some((ws_id, pane_widget)) = find_leaf_focused_pane(state) else {
                 return false;
             };
-            let _ = split_pane(
+            split_pane(
                 state,
                 &ws_id,
                 &pane_widget,
@@ -5011,8 +5144,8 @@ fn dispatch_browser_command(state: &State, command: ShortcutCommand) -> bool {
                     new_pane_first: false,
                     persist: true,
                 },
-            );
-            true
+            )
+            .is_some()
         }
         _ => false,
     }
@@ -5325,9 +5458,49 @@ fn find_leaf_pane(widget: &gtk::Widget, axis: gtk::Orientation, prefer_start: bo
     }
 }
 
-fn mark_workspace_unread(state: &State, ws_id: &str) {
-    mark_workspace_unread_with_message(state, ws_id, "Process needs attention");
+// Upstream `f7c9418` — OS notification routing via freedesktop's DBus
+// notification service. Sidebar unread badges remain the primary signal;
+// these constants/types/functions add the click-back-to-tab toast layer.
+const FREEDESKTOP_NOTIFICATIONS_SERVICE: &str = "org.freedesktop.Notifications";
+const FREEDESKTOP_NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
+const FREEDESKTOP_NOTIFICATIONS_INTERFACE: &str = "org.freedesktop.Notifications";
+const DESKTOP_NOTIFICATION_DBUS_TIMEOUT_MS: i32 = 1_000;
+const DESKTOP_NOTIFICATION_EXPIRE_TIMEOUT_MS: i32 = 10_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DesktopNotificationTarget {
+    workspace_id: String,
+    pane_id: Option<u32>,
+    tab_id: Option<String>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DesktopNotificationRoute {
+    target: DesktopNotificationTarget,
+    activation_token: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DesktopNotificationRequest {
+    summary: String,
+    body: String,
+    sound: app_config::NotificationSound,
+    target: DesktopNotificationTarget,
+    /// `"claude" | "codex" | other` — drives the big right-hand icon
+    /// via the freedesktop `image-path` hint. None falls back to just
+    /// the limux app icon (`app_icon` param).
+    tool: Option<String>,
+}
+
+fn should_emit_desktop_notification(
+    desktop_notifications_enabled: bool,
+    window_active: bool,
+    workspace_is_active: bool,
+    source_focused: bool,
+) -> bool {
+    desktop_notifications_enabled && (!window_active || !workspace_is_active || !source_focused)
+}
+
 
 fn workspace_notification_message(title: &str, body: &str) -> String {
     let title = title.trim();
@@ -5340,15 +5513,67 @@ fn workspace_notification_message(title: &str, body: &str) -> String {
     }
 }
 
-fn mark_workspace_unread_with_message(state: &State, ws_id: &str, message: &str) {
+fn mark_workspace_unread(
+    state: &State,
+    ws_id: &str,
+    source_focused: bool,
+    target: DesktopNotificationTarget,
+) -> Option<DesktopNotificationRequest> {
+    mark_workspace_unread_with_message(
+        state,
+        ws_id,
+        "Process needs attention",
+        source_focused,
+        target,
+        None,
+    )
+}
+
+fn mark_workspace_unread_with_message(
+    state: &State,
+    ws_id: &str,
+    message: &str,
+    source_focused: bool,
+    target: DesktopNotificationTarget,
+    tool_hint: Option<String>,
+) -> Option<DesktopNotificationRequest> {
     let mut s = state.borrow_mut();
     let active_idx = s.active_idx;
+    let window_active = s.window.is_active();
+    let notifications = s.config.borrow().notifications;
     if let Some((idx, ws)) = s
         .workspaces
         .iter_mut()
         .enumerate()
         .find(|(_, w)| w.id == ws_id)
     {
+        let workspace_is_active = idx == active_idx;
+        let desktop_request = should_emit_desktop_notification(
+            notifications.enabled,
+            window_active,
+            workspace_is_active,
+            source_focused,
+        )
+        .then(|| {
+            // Resolve the tool for the right-side image: explicit hint
+            // (CLI `--tool`) wins; otherwise look up the source tab's
+            // sidecar so bell/agent-internal notifications get an icon too.
+            let resolved_tool = tool_hint.clone().or_else(|| {
+                target
+                    .tab_id
+                    .as_deref()
+                    .and_then(crate::limux_tab_sidecar::session_bar_info)
+                    .map(|info| info.tool)
+            });
+            DesktopNotificationRequest {
+                summary: ws.name.clone(),
+                body: message.to_string(),
+                sound: notifications.sound,
+                target: target.clone(),
+                tool: resolved_tool,
+            }
+        });
+
         if idx != active_idx {
             ws.unread = true;
             ws.notify_dot.remove_css_class("limux-notify-dot-hidden");
@@ -5361,7 +5586,347 @@ fn mark_workspace_unread_with_message(state: &State, ws_id: &str, message: &str)
                 row_box.add_css_class("limux-sidebar-row-unread");
             }
         }
+
+        return desktop_request;
     }
+    None
+}
+
+/// Locate one of the bundled color icons (e.g. `limux-claude-color.svg`).
+/// Mirrors the icon-theme search-path walk in `build_window`: dev build
+/// path, packaged path, and fallback to `CARGO_MANIFEST_DIR`.
+///
+/// Tries `.png` first so users can drop a high-res raster icon in next
+/// to the bundled SVG without rebuilding — `image-path` clients
+/// (KDE/Plasma in particular) often render PNGs sharper than SVGs.
+fn tool_icon_path(tool: &str) -> Option<String> {
+    let stem = match tool {
+        "claude" => "limux-claude-color",
+        "codex" => "limux-codex-color",
+        _ => return None,
+    };
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))?;
+    let dirs = [
+        exe_dir.join("../../rust/limux-host-linux/icons"),
+        exe_dir.join("../icons"),
+        std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/icons")),
+    ];
+    for dir in &dirs {
+        for ext in ["png", "svg"] {
+            let path = dir.join(format!("{stem}.{ext}"));
+            if path.exists() {
+                return path
+                    .canonicalize()
+                    .ok()
+                    .and_then(|p| p.to_str().map(str::to_string));
+            }
+        }
+    }
+    None
+}
+
+fn desktop_notification_hints(
+    sound: app_config::NotificationSound,
+    tool: Option<&str>,
+) -> HashMap<String, glib::Variant> {
+    let mut hints = HashMap::from([("desktop-entry".to_string(), crate::APP_ID.to_variant())]);
+    match sound {
+        app_config::NotificationSound::Default => {}
+        app_config::NotificationSound::None => {
+            hints.insert("suppress-sound".to_string(), true.to_variant());
+        }
+        _ => {
+            if let Some(sound_name) = sound.freedesktop_sound_name() {
+                let sound_variant = sound_name.to_variant();
+                hints.insert("sound-name".to_string(), sound_variant.clone());
+                hints.insert("x-canonical-sound-name".to_string(), sound_variant);
+            }
+        }
+    }
+    // Right-side big image. freedesktop notification spec calls this
+    // hint `image-path` (since 1.2; older daemons honored `image_path`).
+    if let Some(path) = tool.and_then(tool_icon_path) {
+        hints.insert("image-path".to_string(), path.to_variant());
+    }
+    hints
+}
+
+fn desktop_notification_actions() -> Vec<String> {
+    vec!["default".to_string(), "Open".to_string()]
+}
+
+fn show_desktop_notification(state: &State, request: DesktopNotificationRequest) {
+    let state = state.clone();
+    gio::DBusProxy::for_bus(
+        gio::BusType::Session,
+        gio::DBusProxyFlags::NONE,
+        None::<&gio::DBusInterfaceInfo>,
+        FREEDESKTOP_NOTIFICATIONS_SERVICE,
+        FREEDESKTOP_NOTIFICATIONS_PATH,
+        FREEDESKTOP_NOTIFICATIONS_INTERFACE,
+        None::<&gio::Cancellable>,
+        move |result| {
+            let Ok(proxy) = result else {
+                return;
+            };
+            let route = DesktopNotificationRoute {
+                target: request.target.clone(),
+                activation_token: None,
+            };
+            // app_icon (param 3) is an icon-theme name, not the app id.
+            // Our installed .desktop file ships `Icon=limux`, matching
+            // the PNGs under ~/.local/share/icons/hicolor/*/apps/limux.png.
+            // The `desktop-entry` hint (APP_ID) stays as a fallback for
+            // notification daemons that prefer .desktop-file lookup.
+            let params = (
+                "Limux",
+                0u32,
+                "limux",
+                request.summary.as_str(),
+                request.body.as_str(),
+                desktop_notification_actions(),
+                desktop_notification_hints(request.sound, request.tool.as_deref()),
+                DESKTOP_NOTIFICATION_EXPIRE_TIMEOUT_MS,
+            )
+                .to_variant();
+            proxy.call(
+                "Notify",
+                Some(&params),
+                gio::DBusCallFlags::NONE,
+                DESKTOP_NOTIFICATION_DBUS_TIMEOUT_MS,
+                None::<&gio::Cancellable>,
+                move |result| {
+                    let Ok(response) = result else {
+                        return;
+                    };
+                    let Some(notification_id) =
+                        desktop_notification_id_from_response(&response)
+                    else {
+                        return;
+                    };
+                    state
+                        .borrow_mut()
+                        .desktop_notification_routes
+                        .insert(notification_id, route.clone());
+                },
+            );
+        },
+    );
+}
+
+fn connect_desktop_notification_watch_async(state: State) {
+    gio::DBusProxy::for_bus(
+        gio::BusType::Session,
+        gio::DBusProxyFlags::NONE,
+        None::<&gio::DBusInterfaceInfo>,
+        FREEDESKTOP_NOTIFICATIONS_SERVICE,
+        FREEDESKTOP_NOTIFICATIONS_PATH,
+        FREEDESKTOP_NOTIFICATIONS_INTERFACE,
+        None::<&gio::Cancellable>,
+        move |result| {
+            let Ok(proxy) = result else {
+                return;
+            };
+            let token_subscription =
+                connect_desktop_notification_token_watch(&proxy, state.clone());
+            let action_subscription =
+                connect_desktop_notification_action_watch(&proxy, state.clone());
+            let closed_subscription =
+                connect_desktop_notification_closed_watch(&proxy, state.clone());
+            let mut s = state.borrow_mut();
+            s._desktop_notification_token_signal = token_subscription;
+            s._desktop_notification_action_signal = action_subscription;
+            s._desktop_notification_closed_signal = closed_subscription;
+        },
+    );
+}
+
+fn desktop_notification_id_from_response(response: &glib::Variant) -> Option<u32> {
+    response
+        .try_child_get::<u32>(0)
+        .ok()
+        .flatten()
+        .or_else(|| response.try_get::<u32>().ok())
+}
+
+fn desktop_notification_action_from_signal(parameters: &glib::Variant) -> Option<(u32, String)> {
+    parameters.try_get::<(u32, String)>().ok()
+}
+
+fn desktop_notification_activation_token_from_signal(
+    parameters: &glib::Variant,
+) -> Option<(u32, String)> {
+    parameters.try_get::<(u32, String)>().ok()
+}
+
+fn desktop_notification_closed_id_from_signal(parameters: &glib::Variant) -> Option<u32> {
+    parameters.try_get::<(u32, u32)>().ok().map(|(id, _)| id)
+}
+
+fn connect_desktop_notification_token_watch(
+    proxy: &gio::DBusProxy,
+    state: State,
+) -> Option<gio::SignalSubscription> {
+    let connection = proxy.connection();
+    Some(connection.subscribe_to_signal(
+        Some(FREEDESKTOP_NOTIFICATIONS_SERVICE),
+        Some(FREEDESKTOP_NOTIFICATIONS_INTERFACE),
+        Some("ActivationToken"),
+        Some(FREEDESKTOP_NOTIFICATIONS_PATH),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |signal| {
+            let Some((notification_id, activation_token)) =
+                desktop_notification_activation_token_from_signal(signal.parameters)
+            else {
+                return;
+            };
+            let mut s = state.borrow_mut();
+            if let Some(route) = s.desktop_notification_routes.get_mut(&notification_id) {
+                route.activation_token = Some(activation_token);
+            }
+        },
+    ))
+}
+
+fn connect_desktop_notification_action_watch(
+    proxy: &gio::DBusProxy,
+    state: State,
+) -> Option<gio::SignalSubscription> {
+    let connection = proxy.connection();
+    Some(connection.subscribe_to_signal(
+        Some(FREEDESKTOP_NOTIFICATIONS_SERVICE),
+        Some(FREEDESKTOP_NOTIFICATIONS_INTERFACE),
+        Some("ActionInvoked"),
+        Some(FREEDESKTOP_NOTIFICATIONS_PATH),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |signal| {
+            let Some((notification_id, action_key)) =
+                desktop_notification_action_from_signal(signal.parameters)
+            else {
+                return;
+            };
+            if action_key != "default" {
+                return;
+            }
+            let route = {
+                let mut s = state.borrow_mut();
+                s.desktop_notification_routes.remove(&notification_id)
+            };
+            let Some(route) = route else {
+                return;
+            };
+            activate_desktop_notification_target(
+                &state,
+                &route.target,
+                route.activation_token.as_deref(),
+            );
+        },
+    ))
+}
+
+fn connect_desktop_notification_closed_watch(
+    proxy: &gio::DBusProxy,
+    state: State,
+) -> Option<gio::SignalSubscription> {
+    let connection = proxy.connection();
+    Some(connection.subscribe_to_signal(
+        Some(FREEDESKTOP_NOTIFICATIONS_SERVICE),
+        Some(FREEDESKTOP_NOTIFICATIONS_INTERFACE),
+        Some("NotificationClosed"),
+        Some(FREEDESKTOP_NOTIFICATIONS_PATH),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |signal| {
+            let Some(notification_id) =
+                desktop_notification_closed_id_from_signal(signal.parameters)
+            else {
+                return;
+            };
+            state
+                .borrow_mut()
+                .desktop_notification_routes
+                .remove(&notification_id);
+        },
+    ))
+}
+
+fn activate_desktop_notification_target(
+    state: &State,
+    target: &DesktopNotificationTarget,
+    activation_token: Option<&str>,
+) {
+    let (workspace_idx, row, sidebar_list, window, workspace_changed) = {
+        let s = state.borrow();
+        let Some((idx, workspace)) = s
+            .workspaces
+            .iter()
+            .enumerate()
+            .find(|(_, workspace)| workspace.id == target.workspace_id)
+        else {
+            return;
+        };
+        (
+            idx,
+            workspace.sidebar_row.clone(),
+            s.sidebar_list.clone(),
+            s.window.clone(),
+            idx != s.active_idx,
+        )
+    };
+
+    if let Some(token) = activation_token.filter(|token| !token.is_empty()) {
+        window.set_startup_id(token);
+    }
+    window.present();
+    switch_workspace(state, workspace_idx);
+    sidebar_list.select_row(Some(&row));
+
+    let state_for_focus = state.clone();
+    let target_for_focus = target.clone();
+    if workspace_changed {
+        glib::idle_add_local_once(move || {
+            glib::idle_add_local_once(move || {
+                focus_desktop_notification_target(&state_for_focus, &target_for_focus);
+            });
+        });
+    } else {
+        glib::idle_add_local_once(move || {
+            focus_desktop_notification_target(&state_for_focus, &target_for_focus);
+        });
+    }
+}
+
+fn focus_desktop_notification_target(state: &State, target: &DesktopNotificationTarget) -> bool {
+    if let Some(pane_id) = target.pane_id {
+        if let Some(pane_widget) = pane::find_pane_widget_by_id(pane_id) {
+            if let Some(tab_id) = target.tab_id.as_deref() {
+                if pane::activate_tab_in_pane(&pane_widget, tab_id) {
+                    return true;
+                }
+            }
+            if pane::focus_active_tab_in_pane(&pane_widget) {
+                return true;
+            }
+        }
+    }
+
+    let root = {
+        let s = state.borrow();
+        s.workspaces
+            .iter()
+            .find(|workspace| workspace.id == target.workspace_id)
+            .map(|workspace| workspace.root.clone())
+    };
+
+    if let Some(root) = root {
+        focus_workspace_entrypoint(&root);
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ use webkit6::prelude::*;
 use crate::app_config::AppConfig;
 use crate::keybind_editor;
 use crate::layout_state::{PaneState, TabContentState, TabState as SavedTabState};
+use limux_control;
 use crate::limux_tab_sidecar;
 use crate::shortcut_config::{NormalizedShortcut, ResolvedShortcutConfig, ShortcutId};
 use crate::terminal::{self, TerminalCallbacks};
@@ -86,6 +87,15 @@ const BROWSER_URL_ENTRY_CSS_CLASSES: [&str; 2] =
 const BROWSER_SEARCH_ENTRY_CSS_CLASS: &str = "limux-browser-search-entry";
 const BROWSER_SEARCH_ENTRY_CSS_CLASSES: [&str; 2] =
     [HOST_ENTRY_CSS_CLASS, BROWSER_SEARCH_ENTRY_CSS_CLASS];
+#[cfg(feature = "webkit")]
+const BROWSER_WEB_VIEW_CSS_CLASS: &str = "limux-browser-web-view";
+
+/// Floor for split-pane sizing. Split paths refuse to bisect a container
+/// that can't fit two children at this size — keeps `gtk::Paned` from
+/// allocating zero-sized GL areas that crash ghostty on rebuild
+/// (upstream `00d485a`).
+pub(crate) const MIN_PANE_WIDTH: i32 = 260;
+pub(crate) const MIN_PANE_HEIGHT: i32 = 160;
 
 pub fn is_tab_dragging() -> bool {
     TAB_DRAGGING.with(|value| value.get())
@@ -151,8 +161,15 @@ pub fn set_workspace_dragging_all(active: bool) {
 type PaneSplitCallback = dyn Fn(&gtk::Widget, gtk::Orientation);
 type PaneWidgetCallback = dyn Fn(&gtk::Widget);
 type PaneSignalCallback = dyn Fn();
+/// `(source_focused, pane_id, tab_id)` — fired on terminal bell, carries
+/// enough identity to route an OS notification back to this exact tab on
+/// click. Upstream `f7c9418`.
+type PaneBellCallback = dyn Fn(bool, u32, &str);
 type PanePathCallback = dyn Fn(&str);
-type PaneDesktopNotificationCallback = dyn Fn(&str, &str);
+/// `(title, body, source_focused, pane_id, tab_id)` — `source_focused`
+/// lets the host suppress OS notifications when the user is already
+/// looking at the source surface. Upstream `f7c9418`.
+type PaneDesktopNotificationCallback = dyn Fn(&str, &str, bool, u32, &str);
 type PaneEmptyCallback = dyn Fn(&gtk::Widget, PaneEmptyReason);
 type PaneOpenBrowserHereCallback = dyn Fn(&gtk::Widget);
 type PaneShortcutStateCallback = dyn Fn() -> Rc<ResolvedShortcutConfig>;
@@ -160,11 +177,15 @@ type PaneShortcutCaptureCallback =
     dyn Fn(ShortcutId, Option<NormalizedShortcut>) -> Result<ResolvedShortcutConfig, String>;
 type PaneSplitWithTabCallback = dyn Fn(&gtk::Widget, &gtk::Widget, gtk::Orientation, String, bool);
 type PaneConfigCallback = dyn Fn() -> Rc<RefCell<AppConfig>>;
+/// Resolve the workspace id that owns a given pane widget. Returns `None`
+/// during early pane construction; callers treat `None` as "don't stamp
+/// `LIMUX_WORKSPACE_ID`". Upstream `1295d12`.
+type PaneWorkspaceLookupCallback = dyn Fn(&gtk::Widget) -> Option<String>;
 
 pub struct PaneCallbacks {
     pub on_split: Box<PaneSplitCallback>,
     pub on_close_pane: Box<PaneWidgetCallback>,
-    pub on_bell: Box<PaneSignalCallback>,
+    pub on_bell: Box<PaneBellCallback>,
     pub on_desktop_notification: Box<PaneDesktopNotificationCallback>,
     pub on_open_browser_here: Box<PaneOpenBrowserHereCallback>,
     pub on_open_keybinds: Box<PaneWidgetCallback>,
@@ -175,6 +196,7 @@ pub struct PaneCallbacks {
     pub on_state_changed: Box<PaneSignalCallback>,
     pub on_split_with_tab: Box<PaneSplitWithTabCallback>,
     pub current_config: Box<PaneConfigCallback>,
+    pub workspace_for_pane: Box<PaneWorkspaceLookupCallback>,
 }
 
 #[derive(Clone)]
@@ -363,6 +385,11 @@ pub const PANE_CSS: &str = r#"
     min-height: 0;
     font-size: 12px;
 }
+.limux-browser,
+.limux-browser-web-view {
+    min-width: 0;
+    min-height: 0;
+}
 .limux-tab-drop-indicator {
     background-color: @accent_bg_color;
     min-width: 2px;
@@ -393,6 +420,7 @@ pub fn create_pane(
         .hexpand(true)
         .vexpand(true)
         .build();
+    outer.set_size_request(MIN_PANE_WIDTH, MIN_PANE_HEIGHT);
 
     let header = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -596,6 +624,46 @@ pub fn cycle_tab_in_pane(pane_widget: &gtk::Widget, delta: i32) {
         &new_id,
     );
     (internals.callbacks.on_state_changed)();
+}
+
+/// Force every terminal under `root` to redraw with its current allocation.
+/// Used after split-tree rebuilds: GTK4's GLArea can lose its size/scale
+/// across reparenting, so without this nudge the ghostty surface paints
+/// at the old size until the next user keystroke (upstream `00d485a`).
+pub fn refresh_terminal_displays_in_root(root: &gtk::Widget) {
+    walk_panes(root, &mut |internals| {
+        for entry in &internals.tab_state.borrow().tabs {
+            if let TabKind::Terminal { state } = &entry.kind {
+                state.handle.refresh_display();
+            }
+        }
+        true
+    });
+}
+
+/// Switch the pane's content stack to `tab_id` if it exists, returning
+/// `true` on success. Used when an OS notification's click routes back
+/// here. Upstream `f7c9418`.
+pub fn activate_tab_in_pane(pane_widget: &gtk::Widget, tab_id: &str) -> bool {
+    let Some(internals) = find_pane_internals(pane_widget) else {
+        return false;
+    };
+    let has_tab = internals
+        .tab_state
+        .borrow()
+        .tabs
+        .iter()
+        .any(|entry| entry.id == tab_id);
+    if !has_tab {
+        return false;
+    }
+    activate_tab(
+        &internals.tab_strip,
+        &internals.content_stack,
+        &internals.tab_state,
+        tab_id,
+    );
+    true
 }
 
 pub fn focus_active_tab_in_pane(pane_widget: &gtk::Widget) -> bool {
@@ -973,6 +1041,8 @@ fn make_terminal_callbacks(
     let pane_outer = internals.pane_outer.clone();
     let term_cwd_for_pwd = term_cwd.clone();
     let tid_for_close = tab_id.to_string();
+    let tid_for_notification = tab_id.to_string();
+    let pane_id = internals.pane_id;
     let tab_state_for_cmd_finished = internals.tab_state.clone();
     let tid_for_cmd_finished = tab_id.to_string();
     let tab_state_for_user_enter = internals.tab_state.clone();
@@ -1012,12 +1082,22 @@ fn make_terminal_callbacks(
         }),
         on_desktop_notification: Box::new({
             let callbacks = internals.callbacks.clone();
-            move |title: &str, body: &str| {
-                (callbacks.on_desktop_notification)(title, body);
+            let tab_id = tid_for_notification.clone();
+            move |title: &str, body: &str, source_focused: bool| {
+                (callbacks.on_desktop_notification)(
+                    title,
+                    body,
+                    source_focused,
+                    pane_id,
+                    &tab_id,
+                );
             }
         }),
-        on_bell: Box::new(move || {
-            (callbacks_for_bell.on_bell)();
+        on_bell: Box::new({
+            let tab_id = tid_for_notification.clone();
+            move |source_focused: bool| {
+                (callbacks_for_bell.on_bell)(source_focused, pane_id, &tab_id);
+            }
         }),
         on_close: Box::new(move || {
             let tab_strip = tab_strip.clone();
@@ -1085,6 +1165,198 @@ fn make_terminal_callbacks(
     }
 }
 
+// Refresh callbacks for per-tab session bars (the bottom strip on agent
+// tabs). Keyed by tab id. Invoked on sidecar dir changes (from window.rs)
+// and on the relative-time tick.
+thread_local! {
+    static SESSION_BAR_REFRESHERS: RefCell<std::collections::HashMap<String, Rc<dyn Fn()>>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// Re-read every visible session bar's sidecar. Called from the sidecar dir
+/// `gio::FileMonitor` so the bar updates as the agent submits / finishes
+/// turns without requiring user interaction.
+pub fn refresh_all_session_bars() {
+    let cbs: Vec<Rc<dyn Fn()>> = SESSION_BAR_REFRESHERS
+        .with(|m| m.borrow().values().cloned().collect());
+    for cb in cbs {
+        cb();
+    }
+}
+
+fn register_session_bar(tab_id: &str, refresh: Rc<dyn Fn()>) {
+    SESSION_BAR_REFRESHERS.with(|m| {
+        m.borrow_mut().insert(tab_id.to_string(), refresh);
+    });
+}
+
+fn unregister_session_bar(tab_id: &str) {
+    SESSION_BAR_REFRESHERS.with(|m| {
+        m.borrow_mut().remove(tab_id);
+    });
+}
+
+/// Locate the IDE binary: PATH first, then `~/dev/tools/idea-*/bin/idea`
+/// (so version bumps under that dir keep working without config). None if
+/// no candidate exists — the "Open in IDE" button is a no-op in that case.
+fn find_idea_binary() -> Option<std::path::PathBuf> {
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in path.split(':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let candidate = std::path::Path::new(dir).join("idea");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let home = dirs::home_dir()?;
+    let tools = home.join("dev/tools");
+    let entries = std::fs::read_dir(&tools).ok()?;
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("idea-") {
+            continue;
+        }
+        let bin = entry.path().join("bin/idea");
+        if bin.is_file() {
+            candidates.push(bin);
+        }
+    }
+    // Pick lexicographically largest — version strings sort by latest.
+    candidates.sort();
+    candidates.pop()
+}
+
+fn launch_idea_at(cwd: &str) {
+    let Some(idea) = find_idea_binary() else {
+        eprintln!("limux: 'idea' not found in PATH or ~/dev/tools/idea-*/bin/idea");
+        return;
+    };
+    let _ = std::process::Command::new(idea)
+        .arg(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// "5m ago" / "2h ago" / "3d ago". Sub-minute resolution stays as seconds so
+/// fresh prompts visibly tick; older entries collapse to coarser units.
+fn humanize_relative(past: std::time::SystemTime) -> String {
+    let now = std::time::SystemTime::now();
+    let secs = now
+        .duration_since(past)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if secs < 5 {
+        "just now".to_string()
+    } else if secs < 60 {
+        format!("{}s ago", secs)
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86400)
+    }
+}
+
+/// Builds the bottom-of-tab strip: "Last prompt: 5m ago" on the left,
+/// Fork + Open-in-IDE buttons on the right. Hidden when the tab has no
+/// agent sidecar — registration is unconditional so a fresh agent session
+/// inside an existing tab can reveal the bar without rebuilding the widget.
+fn build_session_bar(
+    tab_id: &str,
+    term_cwd: &Rc<RefCell<Option<String>>>,
+    pane_outer: &gtk::Box,
+) -> gtk::Box {
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    bar.add_css_class("limux-session-bar");
+    bar.set_visible(false);
+
+    let last_prompt_label = gtk::Label::new(None);
+    last_prompt_label.add_css_class("limux-session-bar-time");
+    last_prompt_label.set_xalign(0.0);
+    last_prompt_label.set_hexpand(true);
+    bar.append(&last_prompt_label);
+
+    let fork_btn = gtk::Button::with_label("Fork");
+    fork_btn.add_css_class("flat");
+    fork_btn.add_css_class("limux-session-bar-button");
+    fork_btn.set_tooltip_text(Some("Fork this agent session into a new tab"));
+    fork_btn.set_visible(false);
+    {
+        let tab_id = tab_id.to_string();
+        let pane_outer = pane_outer.clone();
+        fork_btn.connect_clicked(move |_| {
+            let Some(plan) = limux_tab_sidecar::fork_plan_for(&tab_id) else {
+                return;
+            };
+            let new_tab_id = next_tab_id();
+            limux_tab_sidecar::seed_pending_fork_sidecar(
+                &new_tab_id,
+                &plan.tool,
+                &plan.cwd,
+                &plan.parent_session_id,
+            );
+            let widget: gtk::Widget = pane_outer.clone().upcast();
+            add_terminal_tab_to_pane_with_command_and_cwd(
+                &widget,
+                plan.command,
+                plan.cwd,
+                Some(new_tab_id),
+            );
+        });
+    }
+    bar.append(&fork_btn);
+
+    let ide_btn = gtk::Button::with_label("Open in IDE");
+    ide_btn.add_css_class("flat");
+    ide_btn.add_css_class("limux-session-bar-button");
+    ide_btn.set_tooltip_text(Some("Open the tab's current directory in IntelliJ IDEA"));
+    {
+        let term_cwd = term_cwd.clone();
+        ide_btn.connect_clicked(move |_| {
+            let cwd = term_cwd.borrow().clone();
+            let Some(cwd) = cwd else {
+                eprintln!("limux: tab cwd unknown — cannot open IDE");
+                return;
+            };
+            launch_idea_at(&cwd);
+        });
+    }
+    bar.append(&ide_btn);
+
+    let refresh: Rc<dyn Fn()> = {
+        let label = last_prompt_label.clone();
+        let bar = bar.clone();
+        let fork_btn = fork_btn.clone();
+        let tab_id = tab_id.to_string();
+        Rc::new(move || {
+            let Some(info) = limux_tab_sidecar::session_bar_info(&tab_id) else {
+                bar.set_visible(false);
+                return;
+            };
+            bar.set_visible(true);
+            fork_btn.set_visible(info.fork_available);
+            let text = match info.last_activity {
+                Some(t) => format!("Last prompt: {}", humanize_relative(t)),
+                None => "No prompts yet".to_string(),
+            };
+            label.set_label(&text);
+            let _ = info.tool; // reserved for future per-tool styling
+        })
+    };
+    refresh();
+    register_session_bar(tab_id, refresh);
+
+    bar
+}
+
 fn add_terminal_tab_inner(
     internals: &Rc<PaneInternals>,
     working_directory: Option<&str>,
@@ -1113,17 +1385,50 @@ fn add_terminal_tab_inner(
     };
 
     let resume_command = options.as_ref().and_then(|value| value.command.clone());
+
+    // Stamp identity env vars onto the spawned shell so CLI helpers can
+    // target the current surface without flags (upstream `1295d12`).
+    // `LIMUX_TAB_ID` used to be injected inline in terminal.rs; routes
+    // through `extra_env` now alongside workspace / pane / surface / socket.
+    let pane_widget_for_env: gtk::Widget = internals.pane_outer.clone().upcast();
+    let workspace_id_for_env =
+        (internals.callbacks.workspace_for_pane)(&pane_widget_for_env);
+    let surface_id_for_env = format!("{}:{}", internals.pane_id, tab_id);
+    let mut extra_env: Vec<(String, String)> = Vec::new();
+    if let Some(ws) = workspace_id_for_env {
+        extra_env.push(("LIMUX_WORKSPACE_ID".to_string(), ws));
+    }
+    extra_env.push(("LIMUX_SURFACE_ID".to_string(), surface_id_for_env));
+    extra_env.push(("LIMUX_PANE_ID".to_string(), internals.pane_id.to_string()));
+    extra_env.push(("LIMUX_TAB_ID".to_string(), tab_id.clone()));
+    if let Some(sock) = limux_control::socket_path::resolve_socket_path(
+        None,
+        limux_control::socket_path::SocketMode::Runtime,
+    )
+    .to_str()
+    {
+        extra_env.push(("LIMUX_SOCKET".to_string(), sock.to_string()));
+    }
+
     let term = terminal::create_terminal(
         working_directory,
         terminal::TerminalOptions {
             hover_focus,
             saved_font_size: (internals.callbacks.current_config)().borrow().font_size,
-            tab_id: Some(tab_id.clone()),
+            extra_env,
             command: resume_command,
         },
         term_callbacks,
     );
-    let widget: gtk::Widget = term.overlay.clone().upcast();
+    // Wrap the terminal overlay with a vertical container so agent tabs can
+    // render a "Last prompt time / Fork / Open in IDE" strip above the
+    // surface. The strip hides itself on plain shells via `build_session_bar`.
+    let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    term.overlay.set_vexpand(true);
+    let session_bar = build_session_bar(&tab_id, &term_cwd, &internals.pane_outer);
+    container.append(&session_bar);
+    container.append(&term.overlay);
+    let widget: gtk::Widget = container.upcast();
     internals.content_stack.add_named(&widget, Some(&tab_id));
 
     {
@@ -1657,22 +1962,107 @@ pub fn workspace_has_pinned_command(root: &gtk::Widget) -> bool {
 /// `next_active=true` runs the saved command in tabs marked `start_by_default`;
 /// `false` interrupts the foreground process in every pinned-command tab (hard stop).
 pub fn set_pinned_commands_active(root: &gtk::Widget, next_active: bool) {
+    if next_active {
+        let mut targets: Vec<PinnedRunTarget> = Vec::new();
+        walk_panes(root, &mut |internals| {
+            let entries = internals.tab_state.borrow();
+            for entry in &entries.tabs {
+                if entry.pin_command.is_some()
+                    && matches!(entry.kind, TabKind::Terminal { .. })
+                    && entry.start_by_default
+                {
+                    targets.push(PinnedRunTarget {
+                        tab_state: internals.tab_state.clone(),
+                        content_stack: internals.content_stack.clone(),
+                        tab_strip: internals.tab_strip.clone(),
+                        tab_id: entry.id.clone(),
+                    });
+                }
+            }
+            true
+        });
+        run_pinned_targets_sequentially(targets);
+        return;
+    }
+
+    // Stop path: no need to wake up unrealized surfaces — if there's no
+    // surface there's no child process to interrupt. Hit every pinned-cmd
+    // tab whose surface exists.
     let mut targets: Vec<(Rc<RefCell<TabState>>, String)> = Vec::new();
     walk_panes(root, &mut |internals| {
         let entries = internals.tab_state.borrow();
         for entry in &entries.tabs {
             if entry.pin_command.is_some() && matches!(entry.kind, TabKind::Terminal { .. }) {
-                if next_active && !entry.start_by_default {
-                    continue;
-                }
                 targets.push((internals.tab_state.clone(), entry.id.clone()));
             }
         }
         true
     });
     for (tab_state, tab_id) in targets {
-        set_tab_command_active(&tab_state, &tab_id, next_active);
+        set_tab_command_active(&tab_state, &tab_id, false);
     }
+}
+
+#[derive(Clone)]
+struct PinnedRunTarget {
+    tab_state: Rc<RefCell<TabState>>,
+    content_stack: gtk::Stack,
+    tab_strip: gtk::Box,
+    tab_id: String,
+}
+
+/// Iterate pinned-command tabs one at a time, activating each before sending
+/// its command. Activation triggers GTK to realize the GLArea + create the
+/// ghostty surface; until that fires, `TerminalHandle::run_shell_command`
+/// queues the command on the handle and `connect_realize` drains the queue.
+///
+/// We sequence rather than fan out because `gtk_stack_set_visible_child_name`
+/// only fully realizes the LAST child set during a single layout pass — back
+/// to back synchronous activations would leave earlier tabs unrealized and
+/// their queues never drained. Tabs whose surfaces are already live are run
+/// without delay.
+fn run_pinned_targets_sequentially(mut targets: Vec<PinnedRunTarget>) {
+    while let Some(target) = targets.first().cloned() {
+        let surface_ready = handle_for_tab(&target.tab_state, &target.tab_id)
+            .map(|h| h.is_surface_ready())
+            .unwrap_or(false);
+
+        activate_tab(
+            &target.tab_strip,
+            &target.content_stack,
+            &target.tab_state,
+            &target.tab_id,
+        );
+        set_tab_command_active(&target.tab_state, &target.tab_id, true);
+        targets.remove(0);
+
+        if surface_ready {
+            // No realize wait needed — keep draining the queue inline.
+            continue;
+        }
+        if targets.is_empty() {
+            return;
+        }
+        // GLArea needs an idle pass to realize + spawn the ghostty surface;
+        // 200ms gives the io thread time to wire up the pty before we steal
+        // visibility for the next tab. Chosen empirically — matches the
+        // 150ms workspace-switch warmup in run_pinned_commands_in_workspace.
+        glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || {
+            run_pinned_targets_sequentially(targets);
+        });
+        return;
+    }
+}
+
+fn handle_for_tab(
+    tab_state: &Rc<RefCell<TabState>>,
+    tab_id: &str,
+) -> Option<terminal::TerminalHandle> {
+    let ts = tab_state.borrow();
+    ts.tabs.iter().find(|e| e.id == tab_id).and_then(|entry| match &entry.kind {
+        TabKind::Terminal { state } => Some(state.handle.clone()),
+        _ => None,
+    })
 }
 
 fn walk_panes(widget: &gtk::Widget, visit: &mut dyn FnMut(&Rc<PaneInternals>) -> bool) -> bool {
@@ -1903,8 +2293,15 @@ fn set_tab_color(
     {
         let mut ts = tab_state.borrow_mut();
         if let Some(entry) = ts.tabs.iter_mut().find(|e| e.id == tab_id) {
+            let setting_color = color.is_some();
             entry.custom_color = color;
             apply_tab_color_visual(entry);
+            // Auto-pin: picking a color is a deliberate "I'm keeping this
+            // tab" action. Clearing the color (None) doesn't pin.
+            if setting_color && !entry.pinned {
+                entry.pinned = true;
+                apply_tab_pin_visuals(entry);
+            }
         }
     }
     (callbacks.on_state_changed)();
@@ -2136,7 +2533,16 @@ fn build_tab_button_from_label(
                 }
             };
             if has_command {
-                set_tab_command_active(&tab_state, &tab_id, !currently_active);
+                let next = !currently_active;
+                if next {
+                    // Activate so GTK realizes the GLArea + creates the ghostty
+                    // surface — otherwise run_shell_command on an unrealized
+                    // tab is a no-op (the user's middle-click looks ignored).
+                    // The handle queues the Enter-terminated command and drains
+                    // it from connect_realize.
+                    activate_tab(&tab_strip, &content_stack, &tab_state, &tab_id);
+                }
+                set_tab_command_active(&tab_state, &tab_id, next);
                 return;
             }
             if plain_pinned {
@@ -2294,9 +2700,15 @@ fn show_tab_context_menu(tab_btn: &gtk::Box, tab_id: &str, context: &TabContextM
         {
             let menu_ref = menu.clone();
             let tab_state = context.tab_state.clone();
+            let tab_strip = context.tab_strip.clone();
+            let content_stack = context.content_stack.clone();
             let tid = tab_id.to_string();
             run_btn.connect_clicked(move |_| {
                 menu_ref.popdown();
+                // Activate so the GLArea realizes — same reason as the
+                // middle-click handler above (the handle queues the command
+                // until connect_realize fires).
+                activate_tab(&tab_strip, &content_stack, &tab_state, &tid);
                 set_tab_command_active(&tab_state, &tid, true);
             });
         }
@@ -2518,6 +2930,12 @@ fn show_rename_dialog(
                 let mut ts = state.borrow_mut();
                 if let Some(tab) = ts.find_tab_mut(&tid) {
                     tab.custom_name = Some(new_name.clone());
+                    // Auto-pin: a manual rename is a strong signal the user
+                    // wants to keep this tab across restarts.
+                    if !tab.pinned {
+                        tab.pinned = true;
+                        apply_tab_pin_visuals(tab);
+                    }
                 }
                 drop(ts);
                 crate::limux_tab_sidecar::write_last_title(&tid, &new_name);
@@ -3205,8 +3623,16 @@ fn remove_tab(
     };
     let entry = ts.tabs.remove(idx);
 
+    // Browser tabs: stop the WebView and navigate to about:blank before
+    // dropping. WebKit keeps `<video>` / `<audio>` elements playing in
+    // the background otherwise, even after the parent GtkBox is removed.
+    if let TabKind::Browser { state } = &entry.kind {
+        state.handles.teardown();
+    }
+
     tab_strip.remove(&entry.tab_button);
     content_stack.remove(&entry.content);
+    unregister_session_bar(tab_id);
 
     if ts.tabs.is_empty() {
         drop(ts);
@@ -3300,6 +3726,15 @@ impl BrowserShortcutTarget {
 
 #[cfg(feature = "webkit")]
 impl BrowserHandles {
+    /// Stop any in-flight load and replace the document with about:blank.
+    /// Called when a browser tab is being removed — otherwise WebKit
+    /// happily keeps a `<video>` / `<audio>` element playing in the
+    /// background even after the GtkBox parent is dropped.
+    fn teardown(&self) {
+        self.webview.stop_loading();
+        self.webview.load_uri("about:blank");
+    }
+
     fn is_find_active(&self) -> bool {
         self.search_bar.is_search_mode()
     }
@@ -3438,6 +3873,8 @@ impl BrowserHandles {
 
 #[cfg(not(feature = "webkit"))]
 impl BrowserHandles {
+    fn teardown(&self) {}
+
     fn is_find_active(&self) -> bool {
         false
     }
@@ -3492,6 +3929,72 @@ impl BrowserHandles {
 
     fn use_selection_for_find(&self) -> bool {
         false
+    }
+}
+
+// Upstream `7605026` + `065ba88`: KDE Plasma on Wayland corrupts the
+// WebKit GL renderer in certain configurations — flipping the
+// hardware-acceleration policy to Never works around it. Detect by env
+// (XDG_CURRENT_DESKTOP / WAYLAND_DISPLAY / KDE_FULL_SESSION). The
+// `set_enable_2d_canvas_acceleration` call was dropped upstream because
+// it's missing from older WebKitGTK; we omit it from the start.
+#[cfg(feature = "webkit")]
+fn env_value_contains_token(value: &str, token: &str) -> bool {
+    value
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|part| part.eq_ignore_ascii_case(token))
+}
+
+#[cfg(feature = "webkit")]
+fn is_kde_wayland_session_from_env<'a>(
+    values: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> bool {
+    let mut is_wayland = false;
+    let mut is_kde = false;
+
+    for (key, value) in values {
+        match key {
+            "WAYLAND_DISPLAY" if !value.trim().is_empty() => is_wayland = true,
+            "XDG_SESSION_TYPE" if value.eq_ignore_ascii_case("wayland") => is_wayland = true,
+            "XDG_CURRENT_DESKTOP" | "XDG_SESSION_DESKTOP" | "DESKTOP_SESSION" => {
+                is_kde |= env_value_contains_token(value, "kde")
+                    || env_value_contains_token(value, "plasma");
+            }
+            "KDE_FULL_SESSION" if value.eq_ignore_ascii_case("true") || value == "1" => {
+                is_kde = true;
+            }
+            _ => {}
+        }
+    }
+
+    is_wayland && is_kde
+}
+
+#[cfg(feature = "webkit")]
+fn is_kde_wayland_session() -> bool {
+    let keys = [
+        "WAYLAND_DISPLAY",
+        "XDG_SESSION_TYPE",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_DESKTOP",
+        "DESKTOP_SESSION",
+        "KDE_FULL_SESSION",
+    ];
+    let values = keys
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok().map(|value| (key, value)))
+        .collect::<Vec<_>>();
+
+    is_kde_wayland_session_from_env(values.iter().map(|(key, value)| (*key, value.as_str())))
+}
+
+#[cfg(feature = "webkit")]
+fn configure_browser_settings(settings: &webkit6::Settings) {
+    settings.set_enable_developer_extras(true);
+    settings.set_javascript_can_open_windows_automatically(true);
+
+    if is_kde_wayland_session() {
+        settings.set_hardware_acceleration_policy(webkit6::HardwareAccelerationPolicy::Never);
     }
 }
 
@@ -3593,10 +4096,13 @@ fn create_browser_widget(
         .hexpand(true)
         .vexpand(true)
         .build();
+    webview.add_css_class(BROWSER_WEB_VIEW_CSS_CLASS);
+    webview.set_halign(gtk::Align::Fill);
+    webview.set_valign(gtk::Align::Fill);
+    webview.set_overflow(gtk::Overflow::Hidden);
 
     if let Some(settings) = webkit6::prelude::WebViewExt::settings(&webview) {
-        settings.set_enable_developer_extras(true);
-        settings.set_javascript_can_open_windows_automatically(true);
+        configure_browser_settings(&settings);
     }
 
     let url_entry = gtk::Entry::builder()
@@ -3700,6 +4206,9 @@ fn create_browser_widget(
     vbox.append(&webview.clone());
     vbox.set_hexpand(true);
     vbox.set_vexpand(true);
+    vbox.set_halign(gtk::Align::Fill);
+    vbox.set_valign(gtk::Align::Fill);
+    vbox.set_overflow(gtk::Overflow::Hidden);
     vbox.add_css_class("limux-browser");
 
     let browser_handles = BrowserHandles {

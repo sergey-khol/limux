@@ -18,7 +18,7 @@ use adw::prelude::*;
 use libadwaita as adw;
 use std::path::{Path, PathBuf};
 
-const APP_ID: &str = "dev.limux.linux";
+pub(crate) const APP_ID: &str = "dev.limux.linux";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn append_env(key: &str, value: &str) {
@@ -124,6 +124,15 @@ fn set_ghostty_runtime_env() {
     set_ghostty_runtime_env_for_exe(&exe_path);
 }
 
+/// Strip env vars that belong to the agent / TUI launcher process, not to
+/// shells we'll spawn inside limux. Upstream `7408293`: `claude --resume`
+/// (and any caller that sets `NO_COLOR`) was muting the TUI palette in our
+/// resumed terminals because the variable leaked through to ghostty's
+/// child shells.
+fn sanitize_terminal_child_env() {
+    std::env::remove_var("NO_COLOR");
+}
+
 fn main() {
     if std::env::args().any(|a| a == "--version" || a == "-v") {
         println!("Limux {VERSION}");
@@ -138,6 +147,7 @@ fn main() {
     // Embedded Ghostty needs a resources dir for themes, terminfo, and shell
     // integration; prefer bundled, fall back to system install locations.
     set_ghostty_runtime_env();
+    sanitize_terminal_child_env();
 
     // WebKitGTK's bubblewrap sandbox needs unprivileged user namespaces which
     // may not be available; disable to prevent crashes on launch.

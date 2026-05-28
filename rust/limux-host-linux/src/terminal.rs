@@ -28,10 +28,19 @@ unsafe impl Sync for GhosttyState {}
 static GHOSTTY: OnceLock<GhosttyState> = OnceLock::new();
 static CURRENT_COLOR_SCHEME: AtomicI32 = AtomicI32::new(GHOSTTY_COLOR_SCHEME_LIGHT);
 static WAKEUP_IDLE_QUEUED: AtomicBool = AtomicBool::new(false);
+/// Stand-in pointer when a clipboard read produces no text — keeps the
+/// ghostty completion callback from dereferencing a null and crashing
+/// (upstream `e02d721` / PR #69).
+static EMPTY_CLIPBOARD_TEXT: [u8; 1] = [0];
 
 type TitleChangedCallback = dyn Fn(&str);
 type PwdChangedCallback = dyn Fn(&str);
-type DesktopNotificationCallback = dyn Fn(&str, &str);
+/// `(title, body, source_focused)` — `source_focused` is true when the
+/// originating surface has keyboard focus; lets the host suppress OS
+/// notifications that would interrupt the user's current attention.
+/// Upstream `f7c9418`.
+type DesktopNotificationCallback = dyn Fn(&str, &str, bool);
+type BellCallback = dyn Fn(bool);
 type VoidCallback = dyn Fn();
 type WidgetCallback = dyn Fn(&gtk::Widget);
 
@@ -41,7 +50,7 @@ struct SurfaceEntry {
     on_title_changed: Option<Box<TitleChangedCallback>>,
     on_pwd_changed: Option<Box<PwdChangedCallback>>,
     on_desktop_notification: Option<Box<DesktopNotificationCallback>>,
-    on_bell: Option<Box<VoidCallback>>,
+    on_bell: Option<Box<BellCallback>>,
     on_close: Option<Box<VoidCallback>>,
     on_command_finished: Option<Box<VoidCallback>>,
     clipboard_context: *mut ClipboardContext,
@@ -141,6 +150,15 @@ thread_local! {
     static SURFACE_MAP: RefCell<HashMap<usize, SurfaceEntry>> = RefCell::new(HashMap::new());
 }
 
+/// Queued for `pinned-with-command` tabs that haven't had their surface created
+/// yet (e.g. a workspace-restored tab the user never activated). Drained inside
+/// `connect_realize` once the ghostty surface exists.
+#[derive(Clone)]
+enum PendingSurfaceAction {
+    RunShellCommand(String),
+    Interrupt,
+}
+
 #[derive(Clone)]
 pub struct TerminalHandle {
     surface_cell: Rc<RefCell<Option<ghostty_surface_t>>>,
@@ -148,6 +166,7 @@ pub struct TerminalHandle {
     search_bar: gtk::SearchBar,
     search_entry: gtk::SearchEntry,
     callbacks: Rc<RefCell<TerminalCallbacks>>,
+    pending_actions: Rc<RefCell<Vec<PendingSurfaceAction>>>,
 }
 
 impl TerminalHandle {
@@ -156,8 +175,20 @@ impl TerminalHandle {
     }
 
     pub fn focus_surface(&self) -> bool {
+        self.refresh_display();
         self.gl_area.grab_focus();
         true
+    }
+
+    /// Reapply the surface size + scale and queue a redraw. Run after a
+    /// reparenting event so the next frame paints at the right size
+    /// (`00d485a`).
+    pub fn refresh_display(&self) {
+        let Some(surface) = *self.surface_cell.borrow() else {
+            self.gl_area.queue_render();
+            return;
+        };
+        refresh_realized_surface_display(surface, &self.gl_area);
     }
 
     pub fn perform_binding_action(&self, action: &str) -> bool {
@@ -177,9 +208,25 @@ impl TerminalHandle {
 
     /// Paste body via text path then send synthetic Enter — bracketed paste
     /// would otherwise swallow the line break.
+    ///
+    /// If the ghostty surface hasn't been created yet (tab restored but never
+    /// activated → GLArea unrealized), the command is queued and replayed once
+    /// `connect_realize` finishes wiring the surface. The caller is responsible
+    /// for triggering realization (e.g. by activating the tab) so the queue
+    /// actually drains.
     pub fn run_shell_command(&self, command: &str) {
-        self.send_text(command);
-        self.press_enter();
+        if self.surface_cell.borrow().is_some() {
+            self.send_text(command);
+            self.press_enter();
+        } else {
+            self.pending_actions
+                .borrow_mut()
+                .push(PendingSurfaceAction::RunShellCommand(command.to_string()));
+        }
+    }
+
+    pub fn is_surface_ready(&self) -> bool {
+        self.surface_cell.borrow().is_some()
     }
 
     /// `keycode` must be the platform-native xkb keycode (36=Enter), not a
@@ -189,40 +236,23 @@ impl TerminalHandle {
         let Some(surface) = *self.surface_cell.borrow() else {
             return;
         };
-        let cr = CString::new("\r").unwrap();
-        let event = ghostty_input_key_s {
-            action: GHOSTTY_ACTION_PRESS,
-            mods: GHOSTTY_MODS_NONE,
-            consumed_mods: GHOSTTY_MODS_NONE,
-            keycode: 36,
-            text: cr.as_ptr(),
-            unshifted_codepoint: '\r' as u32,
-            composing: false,
-        };
-        unsafe {
-            ghostty_surface_key(surface, event);
-        }
-        drop(cr);
+        send_enter(surface);
     }
 
     /// Synthetic Ctrl+C → SIGINT. Same xkb-native-keycode caveat as
     /// `press_enter` (54 = `c` on Linux).
     pub fn interrupt_foreground(&self) {
         let Some(surface) = *self.surface_cell.borrow() else {
+            // Surface not created yet ⇒ no child process to interrupt. Queue
+            // a Ctrl+C anyway so a queued Run that drains before this Stop
+            // doesn't leave a runaway command — they replay in submission
+            // order.
+            self.pending_actions
+                .borrow_mut()
+                .push(PendingSurfaceAction::Interrupt);
             return;
         };
-        let event = ghostty_input_key_s {
-            action: GHOSTTY_ACTION_PRESS,
-            mods: GHOSTTY_MODS_CTRL,
-            consumed_mods: GHOSTTY_MODS_CTRL,
-            keycode: 54,
-            text: ptr::null(),
-            unshifted_codepoint: 'c' as u32,
-            composing: false,
-        };
-        unsafe {
-            ghostty_surface_key(surface, event);
-        }
+        send_interrupt(surface);
     }
 
     /// If clipboard holds an image, send raw Ctrl+V (0x16) so a CLI agent
@@ -328,9 +358,91 @@ fn terminal_search_action(query: &str) -> String {
     format!("search:{query}")
 }
 
+fn send_enter(surface: ghostty_surface_t) {
+    let cr = CString::new("\r").unwrap();
+    let event = ghostty_input_key_s {
+        action: GHOSTTY_ACTION_PRESS,
+        mods: GHOSTTY_MODS_NONE,
+        consumed_mods: GHOSTTY_MODS_NONE,
+        keycode: 36,
+        text: cr.as_ptr(),
+        unshifted_codepoint: '\r' as u32,
+        composing: false,
+    };
+    unsafe {
+        ghostty_surface_key(surface, event);
+    }
+    drop(cr);
+}
+
+fn send_interrupt(surface: ghostty_surface_t) {
+    let event = ghostty_input_key_s {
+        action: GHOSTTY_ACTION_PRESS,
+        mods: GHOSTTY_MODS_CTRL,
+        consumed_mods: GHOSTTY_MODS_CTRL,
+        keycode: 54,
+        text: ptr::null(),
+        unshifted_codepoint: 'c' as u32,
+        composing: false,
+    };
+    unsafe {
+        ghostty_surface_key(surface, event);
+    }
+}
+
+fn drain_pending_surface_actions(
+    surface: ghostty_surface_t,
+    pending: &Rc<RefCell<Vec<PendingSurfaceAction>>>,
+) {
+    let actions: Vec<PendingSurfaceAction> = pending.borrow_mut().drain(..).collect();
+    for action in actions {
+        match action {
+            PendingSurfaceAction::RunShellCommand(cmd) => {
+                unsafe {
+                    ghostty_surface_text(surface, cmd.as_ptr() as *const c_char, cmd.len());
+                }
+                send_enter(surface);
+            }
+            PendingSurfaceAction::Interrupt => {
+                send_interrupt(surface);
+            }
+        }
+    }
+}
+
 fn request_terminal_focus(gl_area: &gtk::GLArea, had_focus: &Cell<bool>) {
     had_focus.set(true);
     gl_area.grab_focus();
+}
+
+/// Push the GLArea's current allocation + scale back into ghostty and
+/// queue a render. Cheap; safe to call repeatedly. Used after split
+/// rebuilds, on map, and on resize (upstream `00d485a`).
+fn refresh_surface_display(surface: ghostty_surface_t, gl_area: &gtk::GLArea) {
+    let alloc = gl_area.allocation();
+    let w = alloc.width() as u32;
+    let h = alloc.height() as u32;
+    if w > 0 && h > 0 {
+        let scale = gl_area.scale_factor() as f64;
+        unsafe {
+            ghostty_surface_set_content_scale(surface, scale, scale);
+            ghostty_surface_set_size(surface, w, h);
+        }
+    }
+    unsafe { ghostty_surface_refresh(surface) };
+    gl_area.queue_render();
+}
+
+/// Like `refresh_surface_display` but first re-binds ghostty to the
+/// current GL context if the area is realized. Use after a re-parent.
+fn refresh_realized_surface_display(surface: ghostty_surface_t, gl_area: &gtk::GLArea) {
+    if gl_area.is_realized() {
+        gl_area.make_current();
+        if gl_area.error().is_none() {
+            unsafe { ghostty_surface_display_realized(surface) };
+        }
+    }
+    refresh_surface_display(surface, gl_area);
 }
 
 fn clear_ghostty_preedit(surface: ghostty_surface_t) {
@@ -588,7 +700,7 @@ unsafe extern "C" fn ghostty_action_cb(
                 SURFACE_MAP.with(|map| {
                     if let Some(entry) = map.borrow().get(&surface_key) {
                         if let Some(cb) = &entry.on_desktop_notification {
-                            cb(&title, &body);
+                            cb(&title, &body, entry.gl_area.is_focus());
                         }
                     }
                 });
@@ -621,7 +733,7 @@ unsafe extern "C" fn ghostty_action_cb(
                 SURFACE_MAP.with(|map| {
                     if let Some(entry) = map.borrow().get(&surface_key) {
                         if let Some(cb) = &entry.on_bell {
-                            cb();
+                            cb(entry.gl_area.is_focus());
                         }
                     }
                 });
@@ -690,6 +802,51 @@ unsafe fn clipboard_surface_from_userdata(userdata: *mut c_void) -> Option<ghost
     }
 }
 
+/// Always returns a NUL-terminated CString — None / read failure → empty.
+/// Interior NULs are stripped (CString rejects them outright).
+fn clipboard_read_text_cstring(text: Option<&str>) -> CString {
+    CString::new(text.unwrap_or_default().replace('\0', ""))
+        .expect("clipboard text should not contain NUL bytes after replace")
+}
+
+/// `ghostty_surface_complete_clipboard_request` dereferences `text` to copy
+/// it into the surface — a null pointer would crash. Substitute a static
+/// empty-string pointer when needed.
+fn clipboard_completion_text_ptr(text: *const c_char) -> *const c_char {
+    if text.is_null() {
+        EMPTY_CLIPBOARD_TEXT.as_ptr().cast()
+    } else {
+        text
+    }
+}
+
+fn surface_is_registered(surface: ghostty_surface_t) -> bool {
+    SURFACE_MAP.with(|map| map.borrow().contains_key(&(surface as usize)))
+}
+
+/// All clipboard-completion call sites funnel through here. Skips the FFI
+/// call if the surface has already been freed (async clipboard reads can
+/// outlive their tab) and substitutes an empty pointer for null text.
+unsafe fn complete_clipboard_request(
+    surface: ghostty_surface_t,
+    text: *const c_char,
+    state: *mut c_void,
+    confirmed: bool,
+) {
+    if !surface_is_registered(surface) {
+        return;
+    }
+
+    unsafe {
+        ghostty_surface_complete_clipboard_request(
+            surface,
+            clipboard_completion_text_ptr(text),
+            state,
+            confirmed,
+        );
+    }
+}
+
 unsafe extern "C" fn ghostty_read_clipboard_cb(
     userdata: *mut c_void,
     clipboard_type: c_int,
@@ -702,22 +859,21 @@ unsafe extern "C" fn ghostty_read_clipboard_cb(
 
     let display = match gtk::gdk::Display::default() {
         Some(d) => d,
-        None => return,
+        None => {
+            // Still complete the request — leaving it open would hang ghostty.
+            unsafe {
+                complete_clipboard_request(surface_ptr, ptr::null(), state, true);
+            }
+            return;
+        }
     };
     let clipboard = clipboard_from_type(&display, clipboard_type);
 
     clipboard.read_text_async(gtk::gio::Cancellable::NONE, move |result| {
-        let text = result
-            .ok()
-            .flatten()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        // Strip interior NULs so CString::new doesn't fail.
-        let clean = text.replace('\0', "");
-        if let Ok(cstr) = CString::new(clean) {
-            unsafe {
-                ghostty_surface_complete_clipboard_request(surface_ptr, cstr.as_ptr(), state, true);
-            }
+        let text = result.ok().flatten().map(|s| s.to_string());
+        let cstr = clipboard_read_text_cstring(text.as_deref());
+        unsafe {
+            complete_clipboard_request(surface_ptr, cstr.as_ptr(), state, true);
         }
     });
 }
@@ -802,7 +958,7 @@ unsafe extern "C" fn ghostty_confirm_read_clipboard_cb(
         None => return,
     };
     unsafe {
-        ghostty_surface_complete_clipboard_request(surface_ptr, text, state, true);
+        complete_clipboard_request(surface_ptr, text, state, true);
     }
 }
 
@@ -877,7 +1033,7 @@ pub struct TerminalCallbacks {
     pub on_title_changed: Box<TitleChangedCallback>,
     pub on_pwd_changed: Box<PwdChangedCallback>,
     pub on_desktop_notification: Box<DesktopNotificationCallback>,
-    pub on_bell: Box<VoidCallback>,
+    pub on_bell: Box<BellCallback>,
     pub on_close: Box<VoidCallback>,
     /// OSC 133;D — pin-command UI flips icon back to stopped.
     pub on_command_finished: Box<VoidCallback>,
@@ -895,7 +1051,11 @@ pub struct TerminalCallbacks {
 pub struct TerminalOptions {
     pub hover_focus: Rc<dyn Fn() -> bool>,
     pub saved_font_size: Option<f32>,
-    pub tab_id: Option<String>,
+    /// Identity env vars to expose to the spawned shell — `LIMUX_TAB_ID`,
+    /// `LIMUX_WORKSPACE_ID`, `LIMUX_SURFACE_ID`, `LIMUX_PANE_ID`,
+    /// `LIMUX_SOCKET`. Built per-tab in `pane::add_terminal_tab_inner`.
+    /// Upstream `1295d12`.
+    pub extra_env: Vec<(String, String)>,
     pub command: Option<String>,
 }
 
@@ -919,17 +1079,18 @@ pub fn create_terminal(
     gl_area.set_auto_render(true);
     gl_area.set_focusable(true);
     gl_area.set_can_focus(true);
-    gl_area.connect_map(|gl_area| {
-        gl_area.queue_render();
-    });
+    // The surface-aware connect_map below replaces a former unconditional
+    // queue_render: after a split rebuild the surface needs its size /
+    // scale re-applied, not just a render.
 
     let wd = working_directory.map(|s| s.to_string());
     let saved_font_size = options.saved_font_size;
     let hover_focus = options.hover_focus;
-    let tab_id_for_env = options.tab_id.clone();
+    let extra_env = options.extra_env.clone();
     let resume_command = options.command.clone();
     let callbacks = Rc::new(RefCell::new(callbacks));
     let surface_cell: Rc<RefCell<Option<ghostty_surface_t>>> = Rc::new(RefCell::new(None));
+    let pending_actions: Rc<RefCell<Vec<PendingSurfaceAction>>> = Rc::new(RefCell::new(Vec::new()));
     let had_focus = Rc::new(Cell::new(false));
     let clipboard_context_cell: Rc<Cell<*mut ClipboardContext>> =
         Rc::new(Cell::new(ptr::null_mut()));
@@ -966,7 +1127,19 @@ pub fn create_terminal(
         search_bar: search_bar.clone(),
         search_entry: search_entry.clone(),
         callbacks: callbacks.clone(),
+        pending_actions: pending_actions.clone(),
     };
+
+    {
+        let surface_cell = surface_cell.clone();
+        gl_area.connect_map(move |gl_area| {
+            if let Some(surface) = *surface_cell.borrow() {
+                refresh_realized_surface_display(surface, gl_area);
+            } else {
+                gl_area.queue_render();
+            }
+        });
+    }
 
     {
         let handle = handle.clone();
@@ -1026,8 +1199,9 @@ pub fn create_terminal(
         let callbacks = callbacks.clone();
         let had_focus = had_focus.clone();
         let clipboard_context_cell = clipboard_context_cell.clone();
-        let tab_id_for_env = tab_id_for_env.clone();
+        let extra_env = extra_env.clone();
         let resume_command = resume_command.clone();
+        let pending_actions_for_realize = pending_actions.clone();
         gl_area.connect_realize(move |gl_area| {
             gl_area.make_current();
             if let Some(err) = gl_area.error() {
@@ -1038,8 +1212,14 @@ pub fn create_terminal(
             // Surface already exists → reparenting from a split. Rebind GL
             // renderer to the new context, preserve terminal/pty state.
             if let Some(surface) = *surface_cell.borrow() {
-                unsafe { ghostty_surface_display_realized(surface) };
-                gl_area.queue_render();
+                refresh_realized_surface_display(surface, gl_area);
+                // Defer one more render — the size/scale may settle on
+                // the next idle tick once GTK finishes mapping the new
+                // parent (upstream `00d485a`).
+                let gl_area = gl_area.clone();
+                glib::idle_add_local_once(move || {
+                    gl_area.queue_render();
+                });
                 return;
             }
 
@@ -1077,15 +1257,21 @@ pub fn create_terminal(
                 }
             }
 
-            // Inject LIMUX_TAB_ID into the spawned shell so SessionStart hooks
-            // can write the per-tab sidecar. Safe to drop after
-            // `ghostty_surface_new`: Ghostty dupeZ-copies keys/values into its
-            // arena (embedded.zig:580), unlike `config.command` above.
-            let env_keepalive: Vec<(CString, CString)> = tab_id_for_env
-                .as_ref()
-                .and_then(|id| CString::new(id.as_str()).ok())
-                .map(|v| vec![(CString::new("LIMUX_TAB_ID").unwrap(), v)])
-                .unwrap_or_default();
+            // Stamp identity env vars (LIMUX_TAB_ID, LIMUX_WORKSPACE_ID,
+            // LIMUX_SURFACE_ID, LIMUX_PANE_ID, LIMUX_SOCKET) onto the
+            // spawned shell. Built per-tab in pane.rs and passed through
+            // `extra_env`. Safe to drop after `ghostty_surface_new`:
+            // Ghostty dupeZ-copies keys/values into its arena
+            // (embedded.zig:580), unlike `config.command` above.
+            let env_keepalive: Vec<(CString, CString)> = extra_env
+                .iter()
+                .filter_map(|(k, v)| {
+                    match (CString::new(k.as_str()), CString::new(v.as_str())) {
+                        (Ok(k_c), Ok(v_c)) => Some((k_c, v_c)),
+                        _ => None,
+                    }
+                })
+                .collect();
             let mut env_ffi: Vec<ghostty_env_var_s> = env_keepalive
                 .iter()
                 .map(|(k, v)| ghostty_env_var_s {
@@ -1130,10 +1316,7 @@ pub fn create_terminal(
             let w = alloc.width() as u32;
             let h = alloc.height() as u32;
             if w > 0 && h > 0 {
-                unsafe {
-                    ghostty_surface_set_content_scale(surface, scale, scale);
-                    ghostty_surface_set_size(surface, w, h);
-                }
+                refresh_surface_display(surface, gl_area);
             }
 
             let surface_key = surface as usize;
@@ -1159,16 +1342,20 @@ pub fn create_terminal(
                         })),
                         on_desktop_notification: Some(Box::new({
                             let cb = callbacks.clone();
-                            move |title, body| {
+                            move |title, body, source_focused| {
                                 let callbacks = cb.borrow();
-                                (callbacks.on_desktop_notification)(title, body);
+                                (callbacks.on_desktop_notification)(
+                                    title,
+                                    body,
+                                    source_focused,
+                                );
                             }
                         })),
                         on_bell: Some(Box::new({
                             let cb = callbacks.clone();
-                            move || {
+                            move |source_focused| {
                                 let callbacks = cb.borrow();
-                                (callbacks.on_bell)();
+                                (callbacks.on_bell)(source_focused);
                             }
                         })),
                         on_close: Some(Box::new({
@@ -1196,6 +1383,14 @@ pub fn create_terminal(
                 ghostty_surface_set_focus(surface, true);
             }
 
+            // Replay anything that was queued before the surface existed —
+            // pinned-with-command tabs restored from session.json get hit by
+            // workspace Run-pinned or middle-click Run/Stop while the GLArea
+            // is still unrealized. The handle's run_shell_command /
+            // interrupt_foreground push into this queue when surface_cell is
+            // empty; we drain it here once the surface is live.
+            drain_pending_surface_actions(surface, &pending_actions_for_realize);
+
             request_terminal_focus(gl_area, &had_focus);
         });
     }
@@ -1221,12 +1416,7 @@ pub fn create_terminal(
                 let w = width as u32;
                 let h = height as u32;
                 if w > 0 && h > 0 {
-                    let scale = gl_area.scale_factor() as f64;
-                    unsafe {
-                        ghostty_surface_set_content_scale(surface, scale, scale);
-                        ghostty_surface_set_size(surface, w, h);
-                    }
-                    gl_area.queue_render();
+                    refresh_surface_display(surface, gl_area);
                 }
             }
 
