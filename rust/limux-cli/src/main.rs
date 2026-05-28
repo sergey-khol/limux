@@ -674,6 +674,62 @@ async fn run_send(client: &mut Client, args: &[String]) -> Result<Value> {
     .await
 }
 
+/// `limux notify` — post a sidebar/toast notification (upstream `c45d7de`).
+///
+/// Usage:
+///   limux notify [--workspace <id|ref>] [--subtitle <text>] [--body <text>] <title>
+///   limux notify --title "..." --subtitle "..." --body "..."
+///
+/// Title is required (trailing-positional or --title). Workspace falls back
+/// to LIMUX_WORKSPACE_ID, then to the active workspace.
+async fn run_notify(client: &mut Client, args: &[String]) -> Result<Value> {
+    let workspace = parse_opt(args, "--workspace")
+        .or_else(|| env::var("LIMUX_WORKSPACE_ID").ok())
+        .filter(|s| !s.is_empty());
+
+    let title = parse_opt(args, "--title")
+        .or_else(|| trailing_title(args))
+        .ok_or_else(|| anyhow!("notify requires a title"))?;
+
+    let subtitle = parse_opt(args, "--subtitle").unwrap_or_default();
+    let body = parse_opt(args, "--body")
+        .or_else(|| parse_opt(args, "--message"))
+        .unwrap_or_default();
+
+    let mut params = Map::new();
+    params.insert("title".to_string(), Value::String(title));
+    if !subtitle.is_empty() {
+        params.insert("subtitle".to_string(), Value::String(subtitle));
+    }
+    if !body.is_empty() {
+        params.insert("body".to_string(), Value::String(body));
+    }
+    // Forward source pane/tab so the host can route a toast click back to
+    // the originating surface (Phase 4's env wiring stamps these on every
+    // limux-spawned shell). CLI flags win over env so callers can override.
+    if let Some(pane_id) = parse_opt(args, "--pane")
+        .or_else(|| env::var("LIMUX_PANE_ID").ok())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u32>().ok())
+    {
+        params.insert("pane_id".to_string(), Value::from(pane_id));
+    }
+    if let Some(tab_id) = parse_opt(args, "--tab")
+        .or_else(|| env::var("LIMUX_TAB_ID").ok())
+        .filter(|s| !s.is_empty())
+    {
+        params.insert("tab_id".to_string(), Value::String(tab_id));
+    }
+
+    call_in_workspace_scope(
+        client,
+        workspace,
+        "notification.create",
+        Value::Object(params),
+    )
+    .await
+}
+
 async fn run_new_workspace(client: &mut Client, args: &[String]) -> Result<Value> {
     let cwd = parse_opt(args, "--cwd");
     let command = parse_opt(args, "--command");
@@ -1748,6 +1804,14 @@ async fn execute_command(client: &mut Client, opts: &GlobalOptions) -> Result<Co
             } else {
                 let handle = handle_from_payload(&payload, "surface_id", "surface_ref");
                 CommandOutput::Text(format!("OK {}", handle.trim()))
+            }
+        }
+        "notify" => {
+            let payload = run_notify(client, args).await?;
+            if opts.json_output {
+                CommandOutput::Json(payload)
+            } else {
+                CommandOutput::Text("OK".to_string())
             }
         }
         "new-workspace" => {

@@ -26,6 +26,7 @@ const METHODS: &[&str] = &[
     "workspace.rename",
     "workspace.close",
     "surface.send_text",
+    "notification.create",
 ];
 
 const PARSE_ERROR_CODE: i64 = -32700;
@@ -82,6 +83,22 @@ pub enum ControlCommand {
         text: String,
         reply: mpsc::Sender<BridgeResult>,
     },
+    /// Post a desktop-style notification into the sidebar + toast overlay.
+    /// `target` chooses the workspace to flag as unread; if not provided,
+    /// the currently-active workspace is used. `source_pane_id` /
+    /// `source_tab_id` carry the surface that triggered the call so the
+    /// host can route a toast click back to that exact tab — populated
+    /// from the caller's `LIMUX_PANE_ID` / `LIMUX_TAB_ID` env. Upstream
+    /// `c45d7de` + local extension.
+    CreateNotification {
+        target: WorkspaceTarget,
+        title: String,
+        subtitle: String,
+        body: String,
+        source_pane_id: Option<u32>,
+        source_tab_id: Option<String>,
+        reply: mpsc::Sender<BridgeResult>,
+    },
 }
 
 impl ControlCommand {
@@ -94,7 +111,8 @@ impl ControlCommand {
             | Self::SelectWorkspace { reply, .. }
             | Self::RenameWorkspace { reply, .. }
             | Self::CloseWorkspace { reply, .. }
-            | Self::SendText { reply, .. } => {
+            | Self::SendText { reply, .. }
+            | Self::CreateNotification { reply, .. } => {
                 let _ = reply.send(result);
             }
         }
@@ -318,6 +336,45 @@ fn handle_method(
                     target,
                     surface_hint: optional_string(params, &["surface_id"]),
                     text,
+                    reply,
+                },
+                rx,
+            )
+        }
+        "notification.create" | "notify" => {
+            // Title is required; subtitle and body are optional. Mirrors
+            // cmux notify's shape and maps onto our existing sidebar
+            // unread pipeline (`mark_workspace_unread_with_message`).
+            let Some(title) = optional_string(params, &["title"]) else {
+                return error_response(
+                    id,
+                    BridgeError::invalid_params("notification.create requires title"),
+                );
+            };
+            let subtitle = optional_string(params, &["subtitle"]).unwrap_or_default();
+            let body = optional_string(params, &["body", "message"]).unwrap_or_default();
+            let target = match parse_optional_workspace_target(params, false) {
+                Ok(target) => target,
+                Err(error) => return error_response(id, error),
+            };
+            // Source pane/tab from `LIMUX_PANE_ID` / `LIMUX_TAB_ID` (or
+            // explicit `--pane` / `--tab` CLI flags) — opaque numeric /
+            // string fields, optional. Lets the toast click route back to
+            // the originating surface.
+            let source_pane_id = params
+                .get("pane_id")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            let source_tab_id = optional_string(params, &["tab_id"]);
+            let (reply, rx) = mpsc::channel();
+            (
+                ControlCommand::CreateNotification {
+                    target,
+                    title,
+                    subtitle,
+                    body,
+                    source_pane_id,
+                    source_tab_id,
                     reply,
                 },
                 rx,
