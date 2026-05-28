@@ -3,6 +3,7 @@ zig/.zig-cache/
 zig/zig-out/
 ghostty/.zig-cache/
 ghostty/zig-out/
+.zig-local/
 dist/
 *.tar.gz
 .worktrees/
