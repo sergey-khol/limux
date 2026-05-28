@@ -1733,6 +1733,21 @@ fn build_recent_session_row(
     desc_label.add_css_class("limux-recent-row-desc");
     labels.append(&desc_label);
 
+    // Claude's last reply, captured by the Stop hook. Shown as a dimmer
+    // secondary line beneath the prompt so the user can see the answer
+    // without opening the tab. Absent for sessions that never completed a
+    // turn (or for codex tabs — no Stop hook there yet).
+    if let Some(response) = session.last_response.as_deref() {
+        let response_label = gtk::Label::builder()
+            .label(response)
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .single_line_mode(true)
+            .build();
+        response_label.add_css_class("limux-recent-row-response");
+        labels.append(&response_label);
+    }
+
     row.append(&labels);
 
     if workspace_name.is_some() || age_text.is_some() {
@@ -1962,6 +1977,20 @@ fn reconcile_attention_highlight(
         }
         apply_row_class(&ws.sidebar_row, ATTENTION_CSS_CLASS, row_attn);
         apply_row_class(&ws.sidebar_row, WORKING_CSS_CLASS, row_working);
+        // Notify-dot tri-state: unread (blue, from desktop notification) wins;
+        // else working (yellow); else hidden. Background tints on the row are
+        // handled separately above — this only manages the dot widget.
+        let dot = &ws.notify_dot;
+        dot.remove_css_class("limux-notify-dot");
+        dot.remove_css_class("limux-notify-dot-working");
+        dot.remove_css_class("limux-notify-dot-hidden");
+        if ws.unread {
+            dot.add_css_class("limux-notify-dot");
+        } else if row_working {
+            dot.add_css_class("limux-notify-dot-working");
+        } else {
+            dot.add_css_class("limux-notify-dot-hidden");
+        }
         any_attn |= row_attn;
     }
     // Taskbar urgency: ask Plasma/KWin to highlight the limux entry when an
@@ -5578,10 +5607,10 @@ fn mark_workspace_unread_with_message(
             ws.unread = true;
             ws.notify_dot.remove_css_class("limux-notify-dot-hidden");
             ws.notify_dot.add_css_class("limux-notify-dot");
-            ws.notify_label.set_label(message);
-            ws.notify_label.remove_css_class("limux-notify-msg");
-            ws.notify_label.add_css_class("limux-notify-msg-unread");
-            ws.notify_label.set_visible(true);
+            // Notification body intentionally NOT shown on the workspace row.
+            // The per-session row in the sidebar renders `last_response` as a
+            // secondary line — that's the canonical place for the reply text.
+            // `notify_label` stays hidden (initialized with visible=false).
             if let Some(row_box) = ws.sidebar_row.child() {
                 row_box.add_css_class("limux-sidebar-row-unread");
             }

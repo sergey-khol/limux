@@ -157,6 +157,14 @@ row:selected .limux-ws-star-btn {
 .limux-recent-section row {
     border-radius: 0;
 }
+/* Soften the selected-workspace row. libadwaita's default fills it with the
+ * solid accent color (bright blue), which reads as too loud next to the
+ * subtle tints used elsewhere in the sidebar. Replace it with a low-alpha
+ * neutral fill so "selected" still reads as state without shouting. */
+.limux-sidebar row:selected {
+    background-color: alpha(@window_fg_color, 0.07);
+    color: @window_fg_color;
+}
 .limux-ws-color-swatch {
     min-width: 0;
     min-height: 0;
@@ -189,6 +197,11 @@ row:selected .limux-ws-power-btn:checked {
     font-size: 10px;
     margin-right: 6px;
 }
+.limux-notify-dot-working {
+    color: #e5a50a;
+    font-size: 10px;
+    margin-right: 6px;
+}
 .limux-notify-dot-hidden {
     color: transparent;
     font-size: 10px;
@@ -202,13 +215,11 @@ row:selected .limux-ws-power-btn:checked {
     color: alpha(@accent_bg_color, 0.9);
     font-size: 11px;
 }
-.limux-sidebar-row-unread {
-    background-color: alpha(@accent_bg_color, 0.16);
-    border-left: 3px solid @accent_bg_color;
-    border-radius: 0;
-    margin-left: 0;
-    margin-right: 0;
-}
+/* Unread workspace: the blue notify-dot signals it on the row itself; no
+ * BG fill or left border on the workspace pane. The per-session rows
+ * (Recent Sessions list + expanded children) carry the soft tint via
+ * `.limux-recent-row.limux-ws-attention`. Workspace name stays bold so
+ * the row is still distinguishable in dense sidebars. */
 .limux-sidebar-row-unread .limux-ws-name {
     color: @window_fg_color;
     font-weight: 700;
@@ -358,17 +369,25 @@ row:selected .limux-ws-path {
     color: alpha(@window_fg_color, 0.5);
     font-size: 11px;
 }
+.limux-recent-row-response {
+    color: alpha(@window_fg_color, 0.4);
+    font-size: 11px;
+    font-style: italic;
+}
 .limux-recent-row-icon {
     color: alpha(@window_fg_color, 0.6);
 }
-/* Workspace top-row + Recent Sessions row: soft tint for attention (blue) or
- * working (orange). Working wins via source order when both apply. */
-row.limux-ws-attention .limux-ws-top-row,
+/* Recent Sessions row + per-workspace expanded session rows: soft tint for
+ * attention (blue) or working (orange). Working wins via source order when
+ * both apply.
+ *
+ * The workspace top-row is intentionally left untinted for both states —
+ * the notify-dot (blue for attention/unread, yellow for working) signals
+ * state there without a BG fill. */
 .limux-recent-row.limux-ws-attention {
     background-color: rgba(53, 132, 228, 0.16);
     border-radius: 0;
 }
-row.limux-ws-working .limux-ws-top-row,
 .limux-recent-row.limux-ws-working {
     background-color: rgba(229, 165, 10, 0.18);
     border-radius: 0;
@@ -428,7 +447,7 @@ row:selected .limux-ws-idea-btn image,
  * multiple sessions sit under one workspace. Brighter than hover so it reads
  * as state, not transient pointer feedback. */
 .limux-recent-row.limux-recent-row-active {
-    background-color: alpha(@window_fg_color, 0.18);
+    background-color: alpha(@window_fg_color, 0.07);
 }
 .limux-recent-row.limux-recent-row-active .limux-recent-row-title {
     color: @window_fg_color;

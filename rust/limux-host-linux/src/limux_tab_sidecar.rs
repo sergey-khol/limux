@@ -45,6 +45,13 @@ struct Sidecar {
     /// agent-running tint; orthogonal to `attention` (blue unread badge).
     #[serde(default)]
     state: Option<String>,
+    /// Body of claude's last assistant reply, captured by the Stop hook
+    /// alongside the desktop-notification dispatch. Rendered on the
+    /// per-session row in the sidebar (in addition to `last_prompt`) so
+    /// the user can see what the agent said without opening the tab.
+    /// Truncated to ~500 chars by the hook.
+    #[serde(default)]
+    last_response: Option<String>,
     /// Last tab-strip label observed by limux while the tab was open. Written
     /// from limux (terminal title callback / tab rename / on close), preserved
     /// across SessionStart sub-events by the capture hooks. Used so a Recent
@@ -96,6 +103,10 @@ pub struct RecentSession {
     pub session_id: String,
     pub title: String,
     pub description: String,
+    /// Claude's last assistant reply text (Stop hook captures it into the
+    /// sidecar). Rendered as a secondary line under `description` on the
+    /// session row when present.
+    pub last_response: Option<String>,
     pub last_activity: std::time::SystemTime,
     /// Exposed so the search bar can scan the full transcript body, not just
     /// the cached description.
@@ -412,6 +423,9 @@ pub fn session_for_tab(tab_id: &str) -> Option<RecentSession> {
         session_id: sidecar.session_id,
         title,
         description,
+        last_response: sidecar
+            .last_response
+            .filter(|s| !s.trim().is_empty()),
         last_activity,
         transcript_path: sidecar.transcript_path,
     })
@@ -590,6 +604,7 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
         pending_fork: bool,
         parent_session_id: Option<String>,
         last_title: Option<String>,
+        last_response: Option<String>,
     }
     let mut candidates: Vec<Candidate> = Vec::new();
     for entry in entries.flatten() {
@@ -649,6 +664,7 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
             pending_fork: is_pending,
             parent_session_id: sidecar.parent_session_id,
             last_title: sidecar.last_title,
+            last_response: sidecar.last_response,
         });
     }
 
@@ -755,6 +771,7 @@ pub fn recent_sessions(limit: usize) -> Vec<RecentSession> {
                 session_id: c.session_id,
                 title,
                 description,
+                last_response: c.last_response.filter(|s| !s.trim().is_empty()),
                 last_activity: c.last_activity,
                 transcript_path: c.transcript_path,
             }
