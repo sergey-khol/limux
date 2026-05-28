@@ -34,6 +34,13 @@ struct Sidecar {
     /// on submit instead of waiting for Stop. Truncated to ~500 chars.
     #[serde(default)]
     last_prompt: Option<String>,
+    /// Timestamp captured by claude's `UserPromptSubmit` hook on prompt
+    /// submit. Distinct from `attention_at` (which also bumps on Stop), so
+    /// the per-tab session bar can show genuine "last prompt time" instead
+    /// of "last activity". Codex has no UserPromptSubmit hook today —
+    /// codex sidecars fall back to `attention_at` (notify hook).
+    #[serde(default)]
+    last_prompt_at: Option<String>,
     /// `"working"` | `"idle"` | absent (legacy). Drives the orange
     /// agent-running tint; orthogonal to `attention` (blue unread badge).
     #[serde(default)]
@@ -98,6 +105,51 @@ pub struct RecentSession {
 pub struct ResumePlan {
     pub command: String,
     pub cwd: String,
+}
+
+/// Snapshot for the per-tab session bar at the bottom of agent tabs.
+/// `last_activity` falls back from `last_prompt_at` → `attention_at` →
+/// `started_at`. Pending-fork sidecars (no real session yet) still get an
+/// entry so the bar can render the fork's parent timestamp.
+pub struct SessionBarInfo {
+    pub tool: String,
+    pub last_activity: Option<std::time::SystemTime>,
+    pub fork_available: bool,
+}
+
+/// `None` for terminals without an agent sidecar (plain shells), so the
+/// session bar widget hides itself for non-agent tabs.
+pub fn session_bar_info(tab_id: &str) -> Option<SessionBarInfo> {
+    let sidecar = read_sidecar(tab_id)?;
+    if sidecar.session_id.is_empty() {
+        return None;
+    }
+    let tool = if sidecar.tool.is_empty() {
+        "claude".to_string()
+    } else {
+        sidecar.tool.clone()
+    };
+    let last_activity = sidecar
+        .last_prompt_at
+        .as_deref()
+        .and_then(parse_iso8601_z)
+        .or_else(|| sidecar.attention_at.as_deref().and_then(parse_iso8601_z))
+        .or_else(|| {
+            if sidecar.started_at.is_empty() {
+                None
+            } else {
+                parse_iso8601_z(&sidecar.started_at)
+            }
+        });
+    let fork_available = !(sidecar.pending_fork && is_pending_session_id(&sidecar.session_id))
+        && (sidecar.transcript_path.is_empty()
+            || Path::new(&sidecar.transcript_path).exists())
+        && matches!(tool.as_str(), "claude" | "codex");
+    Some(SessionBarInfo {
+        tool,
+        last_activity,
+        fork_available,
+    })
 }
 
 /// Like [`ResumePlan`] but also carries the parent session id + tool so the

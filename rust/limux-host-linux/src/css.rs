@@ -433,6 +433,28 @@ row:selected .limux-ws-idea-btn image,
 .limux-recent-row.limux-recent-row-active .limux-recent-row-title {
     color: @window_fg_color;
 }
+/* Bottom strip on agent (Claude/Codex) tabs. Hidden on plain shells.
+ * Sits under the terminal surface; visually a thin status line. */
+.limux-session-bar {
+    padding: 2px 8px;
+    background-color: alpha(@window_fg_color, 0.05);
+    border-bottom: 1px solid alpha(@window_fg_color, 0.10);
+}
+.limux-session-bar-time {
+    color: alpha(@window_fg_color, 0.55);
+    font-size: 11px;
+}
+.limux-session-bar-button {
+    min-height: 0;
+    min-width: 0;
+    padding: 1px 8px;
+    font-size: 11px;
+    color: alpha(@window_fg_color, 0.7);
+}
+.limux-session-bar-button:hover {
+    color: @window_fg_color;
+    background-color: alpha(@window_fg_color, 0.12);
+}
 "#;
 
 pub(crate) fn build_window_css(background_opacity: f64) -> String {
