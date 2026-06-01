@@ -634,6 +634,18 @@ fn transcript_ends_interrupted(transcript_path: &str) -> bool {
 /// trigger a transcript tail-read. Codex tracks interrupts via its own hooks
 /// (different transcript format / location), so this is claude-only.
 pub fn reconcile_interrupted_claude() -> bool {
+    // Per-transcript mtime cache so we tail-read only when the file actually
+    // changed since our last look. The interrupt marker always bumps mtime, so
+    // an unchanged mtime guarantees an unchanged verdict — safe to skip. The big
+    // win is a long single tool call: the working tab's transcript mtime is
+    // frozen for its whole duration, so without this we'd re-read 256 KiB every
+    // second to keep concluding "not interrupted". Runs only on the GTK main
+    // thread, so thread_local is sound.
+    thread_local! {
+        static SEEN_MTIME: std::cell::RefCell<
+            std::collections::HashMap<String, std::time::SystemTime>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
     let Some(dir) = sidecar_dir() else {
         return false;
     };
@@ -657,6 +669,24 @@ pub fn reconcile_interrupted_claude() -> bool {
         }
         if !matches!(sidecar.state.as_deref(), Some("working") | Some("waiting")) {
             continue;
+        }
+        // Skip the tail-read when the transcript hasn't changed since last tick.
+        // We record the mtime *before* reading, so a write landing between the
+        // stat and the read just shows up as a fresh mtime next tick — never a
+        // missed interrupt. (Empty/unstattable path → mtime None → never cached,
+        // so transcript_ends_interrupted still runs and returns false cheaply.)
+        let mtime = std::fs::metadata(&sidecar.transcript_path)
+            .and_then(|m| m.modified())
+            .ok();
+        if let Some(m) = mtime {
+            let unchanged =
+                SEEN_MTIME.with(|c| c.borrow().get(&sidecar.transcript_path) == Some(&m));
+            if unchanged {
+                continue;
+            }
+            SEEN_MTIME.with(|c| {
+                c.borrow_mut().insert(sidecar.transcript_path.clone(), m);
+            });
         }
         if !transcript_ends_interrupted(&sidecar.transcript_path) {
             continue;
