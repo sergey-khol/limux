@@ -1047,9 +1047,23 @@ fn make_terminal_callbacks(
     let tid_for_cmd_finished = tab_id.to_string();
     let tab_state_for_user_enter = internals.tab_state.clone();
     let tid_for_user_enter = tab_id.to_string();
+    // Settle-throttle for title persistence. A busy Codex tab retitles every
+    // frame (live ASCII spinner); the tab-strip label follows that live (cheap
+    // in-place set_label), but persisting to the sidecar + poking the sidebar to
+    // rebuild its rows must NOT run per frame — that churn tore down sidebar rows
+    // under the cursor (hover flicker, dropped clicks) and restarted the
+    // working-dot animation. We re-arm this timer on every change so the
+    // persist + refresh fires only once the title has been stable for the settle
+    // window — i.e. once when the turn ends, not once per frame.
+    let title_persist_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let title_pending: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
     TerminalCallbacks {
         on_title_changed: Box::new(move |title: &str| {
+            /// Title must hold steady this long before it reaches the sidecar /
+            /// sidebar. A Codex spinner cycles faster than this, so it never
+            /// settles mid-turn and the sidebar stays quiet until the turn ends.
+            const TITLE_SETTLE: std::time::Duration = std::time::Duration::from_millis(600);
             let has_custom = state_for_title
                 .borrow()
                 .tabs
@@ -1067,13 +1081,32 @@ fn make_terminal_callbacks(
                 // Skip no-op state-changed ping to avoid spamming request_session_save.
                 return;
             }
+            // Tab-strip label tracks the title live — in place, no rebuild.
             title_label.set_label(&display);
-            // Persist into the sidecar (if one exists for this tab) so the
-            // Recent Sessions row keeps this title after the tab is closed.
-            crate::limux_tab_sidecar::write_last_title(&tid_for_title_sidecar, &display);
-            // Poke window layer so sidebar session-row titles re-render; without this
-            // they stay frozen at the last save-triggered label.
-            (callbacks_for_title.on_state_changed)();
+            // Everything below (sidecar write + sidebar rebuild) is deferred to
+            // the settle timer so a per-frame spinner doesn't churn the sidebar.
+            *title_pending.borrow_mut() = Some(display);
+            if let Some(source) = title_persist_timer.borrow_mut().take() {
+                source.remove();
+            }
+            let timer_slot = title_persist_timer.clone();
+            let pending = title_pending.clone();
+            let tid = tid_for_title_sidecar.clone();
+            let callbacks = callbacks_for_title.clone();
+            let source = glib::timeout_add_local_once(TITLE_SETTLE, move || {
+                // Clear our own slot first so the next change doesn't try to
+                // remove an already-fired source.
+                *timer_slot.borrow_mut() = None;
+                let Some(display) = pending.borrow_mut().take() else {
+                    return;
+                };
+                // Persist into the sidecar (if one exists for this tab) so the
+                // Recent Sessions row keeps this title after the tab is closed.
+                crate::limux_tab_sidecar::write_last_title(&tid, &display);
+                // Poke window layer so sidebar session-row titles re-render.
+                (callbacks.on_state_changed)();
+            });
+            *title_persist_timer.borrow_mut() = Some(source);
         }),
         on_pwd_changed: Box::new(move |pwd: &str| {
             *term_cwd_for_pwd.borrow_mut() = Some(pwd.to_string());
@@ -1244,6 +1277,21 @@ fn launch_idea_at(cwd: &str) {
         .spawn();
 }
 
+/// "512 B" / "8.3 KB" / "1.2 MB". Binary units (1024). Sub-KB stays exact;
+/// KB/MB show one decimal so a growing transcript visibly ticks.
+pub(crate) fn humanize_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b < KB {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{:.1} MB", b / MB)
+    }
+}
+
 /// "5m ago" / "2h ago" / "3d ago". Sub-minute resolution stays as seconds so
 /// fresh prompts visibly tick; older entries collapse to coarser units.
 fn humanize_relative(past: std::time::SystemTime) -> String {
@@ -1343,10 +1391,15 @@ fn build_session_bar(
             };
             bar.set_visible(true);
             fork_btn.set_visible(info.fork_available);
-            let text = match info.last_activity {
+            let mut text = match info.last_activity {
                 Some(t) => format!("Last prompt: {}", humanize_relative(t)),
                 None => "No prompts yet".to_string(),
             };
+            // Append transcript size after the time, e.g. "Last prompt: 5m ago · 1.2 MB".
+            if let Some(bytes) = info.transcript_bytes {
+                text.push_str(" · ");
+                text.push_str(&humanize_bytes(bytes));
+            }
             label.set_label(&text);
             let _ = info.tool; // reserved for future per-tool styling
         })

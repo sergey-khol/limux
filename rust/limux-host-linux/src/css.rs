@@ -7,6 +7,7 @@ pub(crate) const WORKSPACE_RENAME_ENTRY_CSS_CLASSES: [&str; 2] =
 
 pub(crate) const ATTENTION_CSS_CLASS: &str = "limux-ws-attention";
 pub(crate) const WORKING_CSS_CLASS: &str = "limux-ws-working";
+pub(crate) const WAITING_CSS_CLASS: &str = "limux-ws-waiting";
 
 pub(crate) const CONTENT_BACKGROUND_RGB: (u8, u8, u8) = (23, 23, 23);
 
@@ -195,16 +196,39 @@ row:selected .limux-ws-power-btn:checked {
 .limux-notify-dot {
     color: @accent_bg_color;
     font-size: 10px;
+    margin-left: 4px;
     margin-right: 6px;
 }
+/* Working dot: gentle breathing pulse. Animates only `opacity`, which GTK
+ * composites on the GPU without relayout/repaint — no measurable cost even
+ * with several workspaces pulsing at once. */
 .limux-notify-dot-working {
     color: #e5a50a;
     font-size: 10px;
+    margin-left: 4px;
     margin-right: 6px;
+    animation: limux-dot-pulse 1.4s ease-in-out infinite;
+}
+@keyframes limux-dot-pulse {
+    0%   { opacity: 1; }
+    50%  { opacity: 0.35; }
+    100% { opacity: 1; }
+}
+/* Waiting dot: agent is mid-turn but blocked on a question / permission and
+ * needs the user to act. Red, with a brisker pulse than the working dot so it
+ * reads as "do something now" rather than "busy". Same opacity-only animation,
+ * so still GPU-cheap. */
+.limux-notify-dot-waiting {
+    color: #e01b24;
+    font-size: 10px;
+    margin-left: 4px;
+    margin-right: 6px;
+    animation: limux-dot-pulse 0.9s ease-in-out infinite;
 }
 .limux-notify-dot-hidden {
     color: transparent;
     font-size: 10px;
+    margin-left: 4px;
     margin-right: 6px;
 }
 .limux-notify-msg {
@@ -392,12 +416,22 @@ row:selected .limux-ws-path {
     background-color: rgba(229, 165, 10, 0.18);
     border-radius: 0;
 }
+/* Waiting (red) outranks working and attention — declared last so source order
+ * wins when a row carries more than one class. Stronger alpha than the others
+ * because "blocked, needs you" should be the loudest of the three. */
+.limux-recent-row.limux-ws-waiting {
+    background-color: rgba(224, 27, 36, 0.20);
+    border-radius: 0;
+}
 row.limux-ws-attention .limux-ws-claude-btn image,
 row.limux-ws-attention .limux-ws-codex-btn image,
 row.limux-ws-working .limux-ws-claude-btn image,
 row.limux-ws-working .limux-ws-codex-btn image,
+row.limux-ws-waiting .limux-ws-claude-btn image,
+row.limux-ws-waiting .limux-ws-codex-btn image,
 .limux-recent-row.limux-ws-attention .limux-recent-row-icon,
-.limux-recent-row.limux-ws-working .limux-recent-row-icon {
+.limux-recent-row.limux-ws-working .limux-recent-row-icon,
+.limux-recent-row.limux-ws-waiting .limux-recent-row-icon {
     filter: none;
     opacity: 1;
 }

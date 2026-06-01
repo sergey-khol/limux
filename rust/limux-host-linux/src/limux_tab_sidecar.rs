@@ -126,6 +126,10 @@ pub struct SessionBarInfo {
     pub tool: String,
     pub last_activity: Option<std::time::SystemTime>,
     pub fork_available: bool,
+    /// Size of the session transcript on disk, in bytes. `None` when the tab
+    /// has no transcript path yet or the file can't be stat'd (fork placeholder,
+    /// just-started session). Drives the "size" readout on the session bar.
+    pub transcript_bytes: Option<u64>,
 }
 
 /// `None` for terminals without an agent sidecar (plain shells), so the
@@ -156,10 +160,18 @@ pub fn session_bar_info(tab_id: &str) -> Option<SessionBarInfo> {
         && (sidecar.transcript_path.is_empty()
             || Path::new(&sidecar.transcript_path).exists())
         && matches!(tool.as_str(), "claude" | "codex");
+    let transcript_bytes = if sidecar.transcript_path.is_empty() {
+        None
+    } else {
+        std::fs::metadata(&sidecar.transcript_path)
+            .ok()
+            .map(|m| m.len())
+    };
     Some(SessionBarInfo {
         tool,
         last_activity,
         fork_available,
+        transcript_bytes,
     })
 }
 
@@ -432,7 +444,8 @@ pub fn session_for_tab(tab_id: &str) -> Option<RecentSession> {
 }
 
 /// One entry per tab needing a sidebar badge: `attention: true` (unread
-/// turn-complete) or `state == "working"` (mid-turn). Idle sidecars skipped.
+/// turn-complete), `state == "working"` (mid-turn), or `state == "waiting"`
+/// (mid-turn but blocked on a question / permission). Idle sidecars skipped.
 pub fn read_attention_entries() -> Vec<AttentionEntry> {
     let Some(dir) = sidecar_dir() else {
         return Vec::new();
@@ -456,8 +469,8 @@ pub fn read_attention_entries() -> Vec<AttentionEntry> {
         let Ok(sidecar) = serde_json::from_slice::<Sidecar>(&bytes) else {
             continue;
         };
-        let is_working = sidecar.state.as_deref() == Some("working");
-        if !sidecar.attention && !is_working {
+        let is_active = matches!(sidecar.state.as_deref(), Some("working") | Some("waiting"));
+        if !sidecar.attention && !is_active {
             continue;
         }
         out.push(AttentionEntry {
@@ -491,6 +504,41 @@ pub fn clear_attention(tab_id: &str) {
     // Preserve `attention_at` — recent-sessions orders by it as monotonic
     // "last turn-complete" so reads don't reshuffle the list.
     map.insert("attention".to_string(), serde_json::Value::Bool(false));
+    let Ok(serialized) = serde_json::to_vec_pretty(&value) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &serialized).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Atomically downgrade `state: "waiting"` (red, blocked on input) back to
+/// `"working"` (yellow) — limux's "mark as read" for the waiting state, called
+/// when the user focuses the tab. The agent is still mid-turn, so we drop to
+/// `working` rather than `idle`. No-op unless the sidecar is currently
+/// `"waiting"`, so it never disturbs working/idle nor races the agent's own
+/// transitions. Silent on errors — runs from the GTK main loop.
+pub fn clear_waiting(tab_id: &str) {
+    let Some(path) = sidecar_path(tab_id) else {
+        return;
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return;
+    };
+    let Some(map) = value.as_object_mut() else {
+        return;
+    };
+    if map.get("state").and_then(|v| v.as_str()) != Some("waiting") {
+        return;
+    }
+    map.insert(
+        "state".to_string(),
+        serde_json::Value::String("working".to_string()),
+    );
     let Ok(serialized) = serde_json::to_vec_pretty(&value) else {
         return;
     };

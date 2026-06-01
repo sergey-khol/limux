@@ -16,7 +16,8 @@ use crate::appearance::{
 };
 use crate::control_bridge::{ControlCommand, WorkspaceTarget};
 use crate::css::{
-    ATTENTION_CSS_CLASS, SIDEBAR_WIDTH, WORKING_CSS_CLASS, WORKSPACE_COLOR_PALETTE,
+    ATTENTION_CSS_CLASS, SIDEBAR_WIDTH, WAITING_CSS_CLASS, WORKING_CSS_CLASS,
+    WORKSPACE_COLOR_PALETTE,
     WORKSPACE_RENAME_ENTRY_CSS_CLASSES, apply_row_class, apply_window_background_class,
     build_window_css, sanitize_background_opacity, sanitize_css_color,
 };
@@ -281,6 +282,8 @@ pub(crate) fn request_session_save(state: &State) {
                 if should_save {
                     save_session_now(&state);
                     // Refresh both panels so active-session highlight and tab open/close show up.
+                    // Title-driven churn is throttled at the source (terminal `on_title_changed`),
+                    // so this no longer fires per frame for a busy agent tab.
                     refresh_workspace_sessions(&state);
                     refresh_recent_sessions_section(&state);
                 }
@@ -1138,10 +1141,14 @@ fn start_attention_watcher(state: &State, window: &adw::ApplicationWindow) {
 
     state.borrow_mut()._sidecar_monitor = Some(monitor);
 
-    // Tick the per-tab session bars so "Last prompt: 5m ago" advances even
-    // when the agent isn't producing sidecar writes. 30 s cadence: coarse
-    // enough to be cheap, fine enough that minute-resolution stays honest.
-    glib::timeout_add_seconds_local(30, move || {
+    // Per-tab session bars ("Last prompt: 5m ago") tick on this steady 1 s
+    // heartbeat, NOT off the sidecar fs monitor. A busy Codex tab rewrites its
+    // sidecar every frame, so driving the bar off fs events made it re-render on
+    // that irregular ~8/s storm — visible flicker — even though the timestamp it
+    // shows only advances once a second. A fixed 1 s cadence keeps the relative
+    // time honest at seconds resolution and the redraw rhythm smooth. The reads
+    // are a handful of tiny cached JSON files, so 1 Hz is cheap.
+    glib::timeout_add_seconds_local(1, move || {
         crate::pane::refresh_all_session_bars();
         glib::ControlFlow::Continue
     });
@@ -1150,15 +1157,19 @@ fn start_attention_watcher(state: &State, window: &adw::ApplicationWindow) {
 fn on_sidecar_dir_changed(state: &State, window: &adw::ApplicationWindow) {
     let attention = crate::limux_tab_sidecar::read_attention_entries();
     reconcile_attention_highlight(state, window, attention);
-    // Per-tab bottom bar (last-prompt-time / Fork / Open in IDE) follows the
-    // same dir-monitor signal so it shows fresh state without polling.
-    crate::pane::refresh_all_session_bars();
+    // NB: the per-tab session bar is intentionally NOT refreshed here. It rode
+    // this fs signal before, which flickered it on a busy Codex tab's per-frame
+    // sidecar churn. It now ticks on the steady 1 s heartbeat in
+    // `start_attention_watcher`; any content change (bar appears, Fork toggles)
+    // shows up on the next tick (≤ 1 s).
 
     let snapshot = crate::limux_tab_sidecar::sidecar_snapshot();
     let changed = state.borrow().recent_sessions_snapshot != snapshot;
     if changed {
         state.borrow_mut().recent_sessions_snapshot = snapshot;
         // Refresh pool once; both refresh functions share it (else double tail-read of transcripts).
+        // Title-spam no longer reaches here per frame — it's settle-throttled at
+        // the source (terminal `on_title_changed`), so genuine sidecar changes are infrequent.
         refresh_recent_sessions_pool(state);
         refresh_recent_sessions_section(state);
         refresh_workspace_sessions(state);
@@ -1179,7 +1190,7 @@ fn reconcile_attention_now(state: &State) {
 }
 
 fn refresh_recent_sessions_section(state: &State) {
-    const MAX_ROWS_DEFAULT: usize = 12;
+    const MAX_ROWS_DEFAULT: usize = 15;
     /// Cap in search mode — bounds transcript reads per keystroke.
     const MAX_ROWS_SEARCH: usize = 10;
     /// Per-transcript byte cap for the prompt haystack. Larger files get their tail scanned.
@@ -1314,21 +1325,29 @@ fn refresh_recent_sessions_section(state: &State) {
     }
 
     // Agent state for icon tints. Read AFTER reconcile so active+focused tabs are cleared.
-    let (unread, working): (
+    let (unread, working, waiting): (
+        std::collections::HashSet<String>,
         std::collections::HashSet<String>,
         std::collections::HashSet<String>,
     ) = {
         let mut unread = std::collections::HashSet::new();
         let mut working = std::collections::HashSet::new();
+        let mut waiting = std::collections::HashSet::new();
         for entry in crate::limux_tab_sidecar::read_attention_entries() {
             if entry.attention {
                 unread.insert(entry.tab_id.clone());
             }
-            if entry.state.as_deref() == Some("working") {
-                working.insert(entry.tab_id);
+            match entry.state.as_deref() {
+                Some("working") => {
+                    working.insert(entry.tab_id);
+                }
+                Some("waiting") => {
+                    waiting.insert(entry.tab_id);
+                }
+                _ => {}
             }
         }
-        (unread, working)
+        (unread, working, waiting)
     };
 
     // Snapshot before widget mutations — build_recent_session_row borrows state itself.
@@ -1426,12 +1445,14 @@ fn refresh_recent_sessions_section(state: &State) {
         let age = format_session_age(now, session.last_activity);
         let is_unread = unread.contains(&session.tab_id);
         let is_working = working.contains(&session.tab_id);
+        let is_waiting = waiting.contains(&session.tab_id);
         let is_active = active_tab.as_deref() == Some(session.tab_id.as_str());
         rows.append(&build_recent_session_row(
             state,
             &session,
             is_unread,
             is_working,
+            is_waiting,
             ws_color.as_deref(),
             tab_color.as_deref(),
             true,
@@ -1529,21 +1550,29 @@ fn focused_workspace_active_tab(state: &State, snapshot_root: &gtk::Widget) -> O
 }
 
 fn refresh_workspace_sessions(state: &State) {
-    let (unread, working): (
+    let (unread, working, waiting): (
+        std::collections::HashSet<String>,
         std::collections::HashSet<String>,
         std::collections::HashSet<String>,
     ) = {
         let mut unread = std::collections::HashSet::new();
         let mut working = std::collections::HashSet::new();
+        let mut waiting = std::collections::HashSet::new();
         for entry in crate::limux_tab_sidecar::read_attention_entries() {
             if entry.attention {
                 unread.insert(entry.tab_id.clone());
             }
-            if entry.state.as_deref() == Some("working") {
-                working.insert(entry.tab_id);
+            match entry.state.as_deref() {
+                Some("working") => {
+                    working.insert(entry.tab_id);
+                }
+                Some("waiting") => {
+                    waiting.insert(entry.tab_id);
+                }
+                _ => {}
             }
         }
-        (unread, working)
+        (unread, working, waiting)
     };
 
     // Index pool by session_id; iterate per-workspace live tabs (not pool directly) so
@@ -1643,6 +1672,7 @@ fn refresh_workspace_sessions(state: &State) {
             let is_unread = unread.contains(&row.tab_id);
             let tab_color = pane::tab_color(&snap.root, &row.tab_id);
             let is_working = working.contains(&row.tab_id);
+            let is_waiting = waiting.contains(&row.tab_id);
             let is_active = active_tab.as_deref() == Some(row.tab_id.as_str());
             let age = format_session_age(now, row.last_activity);
             let btn = build_recent_session_row(
@@ -1650,6 +1680,7 @@ fn refresh_workspace_sessions(state: &State) {
                 &row,
                 is_unread,
                 is_working,
+                is_waiting,
                 tab_color.as_deref(),
                 None,
                 false,
@@ -1667,11 +1698,22 @@ fn refresh_workspace_sessions(state: &State) {
     }
 }
 
+/// Size of a session's transcript on disk, in bytes. `None` for an empty path
+/// (fork placeholder / not started) or a file that can't be stat'd. Cheap — one
+/// `stat` per row build.
+fn session_transcript_bytes(transcript_path: &str) -> Option<u64> {
+    if transcript_path.is_empty() {
+        return None;
+    }
+    std::fs::metadata(transcript_path).ok().map(|m| m.len())
+}
+
 fn build_recent_session_row(
     state: &State,
     session: &crate::limux_tab_sidecar::RecentSession,
     unread: bool,
     working: bool,
+    waiting: bool,
     outer_color: Option<&str>,
     inner_color: Option<&str>,
     reserve_inner_slot: bool,
@@ -1767,8 +1809,16 @@ fn build_recent_session_row(
             meta.append(&ws_label);
         }
         if let Some(age) = age_text {
+            // Append transcript size after the age, e.g. "5m ago · 1.2 MB", so
+            // the left-side rows (Recent + per-workspace) match the per-tab
+            // session bar. Size omitted when the transcript can't be stat'd
+            // (fork placeholder / just-started session).
+            let label_text = match session_transcript_bytes(&session.transcript_path) {
+                Some(bytes) => format!("{age} · {}", pane::humanize_bytes(bytes)),
+                None => age.to_string(),
+            };
             let age_label = gtk::Label::builder()
-                .label(age)
+                .label(&label_text)
                 .xalign(1.0)
                 .single_line_mode(true)
                 .build();
@@ -1789,6 +1839,9 @@ fn build_recent_session_row(
     }
     if working {
         button.add_css_class(WORKING_CSS_CLASS);
+    }
+    if waiting {
+        button.add_css_class(WAITING_CSS_CLASS);
     }
     if active {
         button.add_css_class("limux-recent-row-active");
@@ -1936,10 +1989,11 @@ fn reconcile_attention_highlight(
 ) {
     use std::collections::HashMap;
 
-    let mut by_tab: HashMap<String, (bool, bool)> = HashMap::with_capacity(attention.len());
+    let mut by_tab: HashMap<String, (bool, bool, bool)> = HashMap::with_capacity(attention.len());
     for entry in attention {
         let working = entry.state.as_deref() == Some("working");
-        by_tab.insert(entry.tab_id, (entry.attention, working));
+        let waiting = entry.state.as_deref() == Some("waiting");
+        by_tab.insert(entry.tab_id, (entry.attention, working, waiting));
     }
 
     let window_focused = window.is_active();
@@ -1949,6 +2003,9 @@ fn reconcile_attention_highlight(
     // Tabs the user is looking at right now (active tab per pane, window focused) get
     // their attention auto-cleared on Stop. Background/unfocused tabs survive until ack.
     let mut to_clear: Vec<String> = Vec::new();
+    // Same "mark as read" for the red waiting state: a viewed tab is downgraded
+    // waiting -> working so red doesn't linger once the user is looking at it.
+    let mut to_clear_waiting: Vec<String> = Vec::new();
     let viewed: std::collections::HashSet<String> = if window_focused
         && active_idx < s.workspaces.len()
     {
@@ -1964,33 +2021,54 @@ fn reconcile_attention_highlight(
         let tab_ids = pane::workspace_tab_ids(&ws.root);
         let mut row_attn = false;
         let mut row_working = false;
+        let mut row_waiting = false;
         for tab_id in &tab_ids {
-            let Some((attention, working)) = by_tab.get(tab_id) else {
+            let Some((attention, working, waiting)) = by_tab.get(tab_id) else {
                 continue;
             };
-            if *attention && viewed.contains(tab_id) {
-                to_clear.push(tab_id.clone());
+            if viewed.contains(tab_id) {
+                // Mark-as-read: the user is looking at this tab now. Clear the
+                // blue attention flag and downgrade the red waiting state — both
+                // are "you're not looking" signals. A mid-turn tab stays yellow
+                // (working, or waiting downgraded to working).
+                if *attention {
+                    to_clear.push(tab_id.clone());
+                }
+                if *waiting {
+                    to_clear_waiting.push(tab_id.clone());
+                }
+                if *working || *waiting {
+                    row_working = true;
+                }
                 continue;
             }
             row_attn |= *attention;
             row_working |= *working;
+            row_waiting |= *waiting;
         }
         apply_row_class(&ws.sidebar_row, ATTENTION_CSS_CLASS, row_attn);
         apply_row_class(&ws.sidebar_row, WORKING_CSS_CLASS, row_working);
-        // Notify-dot tri-state: unread (blue, from desktop notification) wins;
-        // else working (yellow); else hidden. Background tints on the row are
-        // handled separately above — this only manages the dot widget.
+        apply_row_class(&ws.sidebar_row, WAITING_CSS_CLASS, row_waiting);
+        // Notify-dot priority: waiting (red, blocked on a question) wins; else
+        // unread (blue, from desktop notification); else working (yellow); else
+        // hidden. Background tints on the row are handled separately above —
+        // this only manages the dot widget.
+        // Idempotent class toggles: only touch a class when its target state
+        // actually changes. Unconditionally remove+re-adding the animated classes
+        // here (this runs on every sidecar fs event) would restart the dot's
+        // pulse animation each time. apply_row_class is a no-op when unchanged.
         let dot = &ws.notify_dot;
-        dot.remove_css_class("limux-notify-dot");
-        dot.remove_css_class("limux-notify-dot-working");
-        dot.remove_css_class("limux-notify-dot-hidden");
-        if ws.unread {
-            dot.add_css_class("limux-notify-dot");
-        } else if row_working {
-            dot.add_css_class("limux-notify-dot-working");
-        } else {
-            dot.add_css_class("limux-notify-dot-hidden");
-        }
+        let want_waiting = row_waiting;
+        let want_unread = !want_waiting && ws.unread;
+        let want_working = !want_waiting && !want_unread && row_working;
+        apply_row_class(dot, "limux-notify-dot-waiting", want_waiting);
+        apply_row_class(dot, "limux-notify-dot", want_unread);
+        apply_row_class(dot, "limux-notify-dot-working", want_working);
+        apply_row_class(
+            dot,
+            "limux-notify-dot-hidden",
+            !want_waiting && !want_unread && !want_working,
+        );
         any_attn |= row_attn;
     }
     // Taskbar urgency: ask Plasma/KWin to highlight the limux entry when an
@@ -2010,6 +2088,9 @@ fn reconcile_attention_highlight(
 
     for tab_id in to_clear {
         crate::limux_tab_sidecar::clear_attention(&tab_id);
+    }
+    for tab_id in to_clear_waiting {
+        crate::limux_tab_sidecar::clear_waiting(&tab_id);
     }
 }
 
