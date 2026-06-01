@@ -1148,8 +1148,24 @@ fn start_attention_watcher(state: &State, window: &adw::ApplicationWindow) {
     // shows only advances once a second. A fixed 1 s cadence keeps the relative
     // time honest at seconds resolution and the redraw rhythm smooth. The reads
     // are a handful of tiny cached JSON files, so 1 Hz is cheap.
+    let state_weak = Rc::downgrade(state);
+    let window_weak = window.downgrade();
     glib::timeout_add_seconds_local(1, move || {
         crate::pane::refresh_all_session_bars();
+        // Claude fires no hook on Esc-interrupt (Stop only fires on a natural
+        // turn end), so a "working"/"waiting" state can get stuck after the user
+        // cancels a turn. Detect an interrupted transcript, reset the sidecar to
+        // idle, and refresh the three tinted surfaces so the dot/tint clears.
+        if let (Some(state), Some(window)) = (state_weak.upgrade(), window_weak.upgrade()) {
+            if crate::limux_tab_sidecar::reconcile_interrupted_claude() {
+                let attention = crate::limux_tab_sidecar::read_attention_entries();
+                reconcile_attention_highlight(&state, &window, attention);
+                state.borrow_mut().recent_sessions_snapshot =
+                    crate::limux_tab_sidecar::sidecar_snapshot();
+                refresh_recent_sessions_section(&state);
+                refresh_workspace_sessions(&state);
+            }
+        }
         glib::ControlFlow::Continue
     });
 }

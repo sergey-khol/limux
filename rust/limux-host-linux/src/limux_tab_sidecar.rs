@@ -548,6 +548,140 @@ pub fn clear_waiting(tab_id: &str) {
     }
 }
 
+/// True if the Claude transcript's last *conversational* entry — ignoring
+/// `file-history-snapshot` / `system` meta and `tool_result` echoes — is the
+/// `[Request interrupted by user]` marker. That means the user pressed Esc and
+/// hasn't resumed. Claude fires NO hook on interrupt (Stop only fires on a
+/// natural turn end), so this is the only signal limux has that an agent stopped
+/// working without completing. Scans only the file tail.
+///
+/// Precise by construction: during genuine work the trailing entry is always an
+/// assistant message or a tool_use/tool_result — never the marker — so a long
+/// single tool call never trips this.
+fn transcript_ends_interrupted(transcript_path: &str) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    if transcript_path.is_empty() {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(transcript_path) else {
+        return false;
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    // 256 KiB tail comfortably holds the last several JSONL entries even with
+    // large tool payloads; we only need the trailing conversational turn.
+    const TAIL: u64 = 256 * 1024;
+    if file.seek(SeekFrom::Start(len.saturating_sub(TAIL))).is_err() {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    // The tail may slice the first line mid-record; from_utf8_lossy + a failed
+    // parse on that partial line (skipped below) keeps us safe.
+    let buf = String::from_utf8_lossy(&bytes);
+    for line in buf.lines().rev() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue; // sliced partial first line, or non-JSON — skip
+        };
+        match v.get("type").and_then(|t| t.as_str()) {
+            // Real assistant output after any earlier interrupt → still a live
+            // turn (or a completed one); not an unresumed interrupt.
+            Some("assistant") => return false,
+            Some("user") => {
+                let content = v.get("message").and_then(|m| m.get("content"));
+                // tool_result entries are user-typed but not a turn boundary.
+                let is_tool_result = content
+                    .and_then(|c| c.as_array())
+                    .map(|arr| {
+                        arr.iter().any(|p| {
+                            p.get("type").and_then(|t| t.as_str()) == Some("tool_result")
+                        })
+                    })
+                    .unwrap_or(false);
+                if is_tool_result {
+                    continue;
+                }
+                let text = match content {
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(serde_json::Value::Array(arr)) => arr
+                        .iter()
+                        .filter(|p| p.get("type").and_then(|t| t.as_str()) == Some("text"))
+                        .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    _ => String::new(),
+                };
+                return text.contains("Request interrupted by user");
+            }
+            // file-history-snapshot / system / summary — skip, keep walking up.
+            _ => continue,
+        }
+    }
+    false
+}
+
+/// Reset to `idle` any Claude sidecar stuck in `working`/`waiting` whose
+/// transcript now ends in an interrupt marker. Returns true if any sidecar
+/// changed, so the caller can refresh the sidebar tints. Called on the 1 s
+/// heartbeat; cheap — only the handful of currently-active claude sidecars
+/// trigger a transcript tail-read. Codex tracks interrupts via its own hooks
+/// (different transcript format / location), so this is claude-only.
+pub fn reconcile_interrupted_claude() -> bool {
+    let Some(dir) = sidecar_dir() else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return false;
+    };
+    let mut changed = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(sidecar) = serde_json::from_slice::<Sidecar>(&bytes) else {
+            continue;
+        };
+        if sidecar.tool != "claude" {
+            continue;
+        }
+        if !matches!(sidecar.state.as_deref(), Some("working") | Some("waiting")) {
+            continue;
+        }
+        if !transcript_ends_interrupted(&sidecar.transcript_path) {
+            continue;
+        }
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let Some(map) = value.as_object_mut() else {
+            continue;
+        };
+        map.insert(
+            "state".to_string(),
+            serde_json::Value::String("idle".to_string()),
+        );
+        let Ok(serialized) = serde_json::to_vec_pretty(&value) else {
+            continue;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &serialized).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Persist the tab's current tab-strip label into its sidecar so the Recent
 /// Sessions row keeps that title after the tab is closed (instead of falling
 /// back to the cwd basename). No-op if no sidecar exists yet (terminal has
