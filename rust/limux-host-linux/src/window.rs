@@ -1913,15 +1913,19 @@ fn build_recent_session_row(
     // secondary line beneath the prompt so the user can see the answer
     // without opening the tab. Absent for sessions that never completed a
     // turn (or for codex tabs — no Stop hook there yet).
-    if let Some(response) = session.last_response.as_deref() {
-        let response_label = gtk::Label::builder()
-            .label(response)
-            .xalign(0.0)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .single_line_mode(true)
-            .build();
-        response_label.add_css_class("limux-recent-row-response");
-        labels.append(&response_label);
+    // Disabled for now — flip to re-enable the secondary response line.
+    const SHOW_LAST_RESPONSE: bool = false;
+    if SHOW_LAST_RESPONSE {
+        if let Some(response) = session.last_response.as_deref() {
+            let response_label = gtk::Label::builder()
+                .label(response)
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .single_line_mode(true)
+                .build();
+            response_label.add_css_class("limux-recent-row-response");
+            labels.append(&response_label);
+        }
     }
 
     row.append(&labels);
