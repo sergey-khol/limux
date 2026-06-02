@@ -284,11 +284,7 @@ pub const PANE_CSS: &str = r#"
     border: none;
     border-radius: 0;
     padding: 5px 5px 5px 12px;
-    /* Inactive tabs are dimmed hard so the active one is unmistakable even when
-       several tabs carry custom colors — focus reads from contrast, not shape.
-       See the per-tab colored-tab provider in apply_tab_color_visual for the
-       matching muted-vs-vivid background treatment. */
-    color: alpha(@window_fg_color, 0.4);
+    color: alpha(@window_fg_color, 0.5);
     min-height: 0;
     font-size: 14px;
 }
@@ -303,7 +299,12 @@ pub const PANE_CSS: &str = r#"
 }
 .limux-tab-active {
     color: @window_fg_color;
-    background: alpha(@window_fg_color, 0.14);
+    background: alpha(@window_fg_color, 0.08);
+    /* Focus cue: a 2px underline along the bottom edge. inset box-shadow draws
+       it inside the box so it adds no height (no layout shift vs inactive tabs).
+       Uncolored tabs use the system accent; colored tabs override this with
+       their own hue in the per-tab provider (apply_tab_color_visual). */
+    box-shadow: inset 0 -2px 0 0 @accent_bg_color;
 }
 .limux-tab-close {
     background: none;
@@ -2322,18 +2323,16 @@ fn apply_tab_color_visual(entry: &mut TabEntry) {
 
     if let Some(color) = entry.custom_color.as_deref() {
         let safe = crate::css::sanitize_css_color(color);
-        // "Dim the rest": inactive colored tabs are muted (the hue is mixed
-        // halfway toward the window background, so it stays identifiable but
-        // grayed) and only lightly filled; the active tab keeps the full,
-        // vivid color at a much stronger alpha. The widened saturation + alpha
-        // gap — plus the dimmer inactive text from `.limux-tab` — makes the
-        // focused tab obvious without any extra border/underline shape.
-        // Source order matters: each :hover sits after its base so it wins.
+        // The active tab gets a 2px underline in its own (full-strength) color —
+        // overriding the global accent underline from `.limux-tab-active` — so
+        // focus reads at a glance even when several tabs carry custom colors.
+        // inset box-shadow adds no height. :hover rules sit last so they win
+        // over the inactive base.
         let css = format!(
-            "box {{ background: alpha(mix({c}, @window_bg_color, 0.5), 0.22); }}\n\
-             box:hover {{ background: alpha(mix({c}, @window_bg_color, 0.35), 0.30); }}\n\
-             box.limux-tab-active {{ background: alpha({c}, 0.50); }}\n\
-             box.limux-tab-active:hover {{ background: alpha({c}, 0.60); }}\n",
+            "box {{ background: alpha({c}, 0.18); }}\n\
+             box.limux-tab-active {{ background: alpha({c}, 0.40); box-shadow: inset 0 -2px 0 0 {c}; }}\n\
+             box:hover {{ background: alpha({c}, 0.28); }}\n\
+             box.limux-tab-active:hover {{ background: alpha({c}, 0.48); box-shadow: inset 0 -2px 0 0 {c}; }}\n",
             c = safe,
         );
         provider.load_from_data(&css);
