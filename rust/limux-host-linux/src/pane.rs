@@ -1232,6 +1232,187 @@ fn unregister_session_bar(tab_id: &str) {
     SESSION_BAR_REFRESHERS.with(|m| {
         m.borrow_mut().remove(tab_id);
     });
+    GIT_DIFFSTATS.with(|m| {
+        m.borrow_mut().remove(tab_id);
+    });
+}
+
+/// Re-run a single tab's session-bar refresh closure (no-op if the tab is
+/// gone). Used to repaint the bar when an async git diff completes.
+fn refresh_session_bar(tab_id: &str) {
+    if let Some(cb) = SESSION_BAR_REFRESHERS.with(|m| m.borrow().get(tab_id).cloned()) {
+        cb();
+    }
+}
+
+/// Cached git diff stats per tab, computed off the main thread. The 1 s
+/// session-bar tick reads `text` directly (no git); a fresh compute is kicked
+/// only by `maybe_refresh_git_diffstat` under tight gates.
+struct GitDiffEntry {
+    /// Formatted segment as red/green Pango markup (green `+N`, red `-N`), or
+    /// `None` for a clean tree / no commits / not-yet-computed.
+    text: Option<String>,
+    /// Did the last compute find a git work tree? Non-repos aren't polled.
+    repo: bool,
+    /// cwd the cached value was computed for — a change forces a recompute.
+    cwd: String,
+    last_run: std::time::Instant,
+    in_flight: bool,
+}
+
+thread_local! {
+    static GIT_DIFFSTATS: RefCell<std::collections::HashMap<String, GitDiffEntry>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+fn git_diffstat_text(tab_id: &str) -> Option<String> {
+    GIT_DIFFSTATS.with(|m| m.borrow().get(tab_id).and_then(|e| e.text.clone()))
+}
+
+/// Decide whether to recompute this tab's git diff stats and, if so, run git on
+/// a background thread and post the result back to the main context. Cheap and
+/// quiet by construction:
+/// - skips entirely unless the bar is mapped (visible active tab),
+/// - polls a repo at most once per `GIT_POLL`,
+/// - never re-polls a non-repo cwd (only a cwd change re-triggers it),
+/// - the git process runs off-thread so this never blocks the UI.
+fn maybe_refresh_git_diffstat(tab_id: &str, cwd: Option<&str>, visible: bool) {
+    /// Minimum gap between git invocations for one tab. Unstaged edits can't be
+    /// detected without polling, so this is the cost ceiling: one backgrounded
+    /// `git diff` every few seconds for the focused tab only.
+    const GIT_POLL: std::time::Duration = std::time::Duration::from_secs(4);
+    if !visible {
+        return;
+    }
+    let Some(cwd) = cwd else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    let should = GIT_DIFFSTATS.with(|m| match m.borrow().get(tab_id) {
+        None => true,
+        Some(e) if e.in_flight => false,
+        Some(e) if e.cwd != cwd => true, // cd'd elsewhere → recompute now
+        Some(e) if e.repo && now.duration_since(e.last_run) >= GIT_POLL => true,
+        _ => false, // clean throttle window, or known non-repo → leave it
+    });
+    if !should {
+        return;
+    }
+    GIT_DIFFSTATS.with(|m| {
+        let mut map = m.borrow_mut();
+        let entry = map.entry(tab_id.to_string()).or_insert_with(|| GitDiffEntry {
+            text: None,
+            repo: true,
+            cwd: cwd.to_string(),
+            last_run: now,
+            in_flight: false,
+        });
+        entry.in_flight = true;
+        entry.last_run = now;
+        entry.cwd = cwd.to_string();
+    });
+
+    let tab_id_owned = tab_id.to_string();
+    let cwd_owned = cwd.to_string();
+    let context = glib::MainContext::default();
+    let spawned = std::thread::Builder::new()
+        .name("limux-gitstat".into())
+        .spawn(move || {
+            let (repo, text) = compute_git_diffstat(&cwd_owned);
+            context.invoke(move || {
+                GIT_DIFFSTATS.with(|m| {
+                    if let Some(e) = m.borrow_mut().get_mut(&tab_id_owned) {
+                        e.in_flight = false;
+                        e.repo = repo;
+                        e.text = text;
+                    }
+                });
+                refresh_session_bar(&tab_id_owned);
+            });
+        });
+    if spawned.is_err() {
+        // Couldn't spawn — clear the flag so we retry next tick instead of
+        // wedging this tab's stats in a permanent in-flight state.
+        GIT_DIFFSTATS.with(|m| {
+            if let Some(e) = m.borrow_mut().get_mut(tab_id) {
+                e.in_flight = false;
+            }
+        });
+    }
+}
+
+/// Runs on a worker thread. Returns `(is_repo, formatted_stats)`. Total
+/// uncommitted change vs HEAD (staged + unstaged tracked files); untracked
+/// files aren't counted, matching `git diff`.
+fn compute_git_diffstat(cwd: &str) -> (bool, Option<String>) {
+    // Detect the repo explicitly: outside a work tree `git diff` falls back to
+    // --no-index and emits a locale-dependent usage error (not a clean
+    // "not a git repository" string), so parsing diff's stderr is unreliable.
+    // rev-parse --is-inside-work-tree is the canonical, locale-independent test.
+    let is_repo = std::process::Command::new("git")
+        .args(["-C", cwd, "rev-parse", "--is-inside-work-tree"])
+        .output()
+        .map(|o| o.status.success() && o.stdout.starts_with(b"true"))
+        .unwrap_or(false);
+    if !is_repo {
+        return (false, None);
+    }
+    // --no-optional-locks: never take the index lock, so polling can't race a
+    // real git command in that worktree.
+    let output = std::process::Command::new("git")
+        .args(["--no-optional-locks", "-C", cwd, "diff", "--shortstat", "HEAD"])
+        .output();
+    match output {
+        Ok(o) if o.status.success() => {
+            (true, format_shortstat(&String::from_utf8_lossy(&o.stdout)))
+        }
+        // In a repo but diff failed (e.g. unborn HEAD, no commits yet) — still a
+        // repo (so polling continues), just no stats to show.
+        _ => (true, None),
+    }
+}
+
+/// Parse `git diff --shortstat` output — e.g.
+/// " 3 files changed, 120 insertions(+), 45 deletions(-)" — into colored Pango
+/// markup: a green `+120` and a red `-45`. `None` when there are no insertions
+/// or deletions (clean tree). The result is fed straight to `Label::set_markup`.
+fn format_shortstat(s: &str) -> Option<String> {
+    /// Insertions green, deletions red — saturated mid-bright hues (not pastel,
+    /// not dark) for strong contrast against the dark bar. Rendered bold and a
+    /// step larger than the dim 11px time text so the numbers stand out.
+    const ADD_COLOR: &str = "#33d17a";
+    const DEL_COLOR: &str = "#ff6b6b";
+    let mut ins: u64 = 0;
+    let mut del: u64 = 0;
+    for part in s.split(',') {
+        let p = part.trim();
+        if let Some(n) = p
+            .strip_suffix(" insertions(+)")
+            .or_else(|| p.strip_suffix(" insertion(+)"))
+        {
+            ins = n.trim().parse().unwrap_or(0);
+        } else if let Some(n) = p
+            .strip_suffix(" deletions(-)")
+            .or_else(|| p.strip_suffix(" deletion(-)"))
+        {
+            del = n.trim().parse().unwrap_or(0);
+        }
+    }
+    if ins == 0 && del == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if ins > 0 {
+        parts.push(format!(
+            "<span foreground=\"{ADD_COLOR}\" weight=\"bold\" size=\"larger\">+{ins}</span>"
+        ));
+    }
+    if del > 0 {
+        parts.push(format!(
+            "<span foreground=\"{DEL_COLOR}\" weight=\"bold\" size=\"larger\">-{del}</span>"
+        ));
+    }
+    Some(parts.join(" "))
 }
 
 /// Locate the IDE binary: PATH first, then `~/dev/tools/idea-*/bin/idea`
@@ -1393,6 +1574,7 @@ fn build_session_bar(
         let bar = bar.clone();
         let fork_btn = fork_btn.clone();
         let tab_id = tab_id.to_string();
+        let term_cwd = term_cwd.clone();
         Rc::new(move || {
             let Some(info) = limux_tab_sidecar::session_bar_info(&tab_id) else {
                 bar.set_visible(false);
@@ -1400,16 +1582,30 @@ fn build_session_bar(
             };
             bar.set_visible(true);
             fork_btn.set_visible(info.fork_available);
-            let mut text = match info.last_activity {
-                Some(t) => format!("Last prompt: {}", humanize_relative(t)),
+            let mut prompt = match info.last_activity {
+                Some(t) => humanize_relative(t),
                 None => "No prompts yet".to_string(),
             };
-            // Append transcript size after the time, e.g. "Last prompt: 5m ago · 1.2 MB".
+            // Append transcript size after the time, e.g. "5m ago · 1.2 MB".
             if let Some(bytes) = info.transcript_bytes {
-                text.push_str(" · ");
-                text.push_str(&humanize_bytes(bytes));
+                prompt.push_str(" · ");
+                prompt.push_str(&humanize_bytes(bytes));
             }
-            label.set_label(&text);
+            // Kick a throttled, off-main-thread git diff for the tab's cwd (only
+            // when this bar is actually on screen). The git subprocess never
+            // blocks this closure; the value shown is whatever the last completed
+            // compute cached (already-formatted, red/green Pango markup).
+            let cwd = term_cwd.borrow().clone();
+            maybe_refresh_git_diffstat(&tab_id, cwd.as_deref(), bar.is_mapped());
+            // Diff stats sit to the LEFT of the prompt text, separated by a gap
+            // (no middle-dot). The prompt is markup-escaped (the git segment is
+            // trusted markup we built).
+            let escaped_prompt = glib::markup_escape_text(&prompt);
+            let markup = match git_diffstat_text(&tab_id) {
+                Some(git) => format!("{git}    {escaped_prompt}"),
+                None => escaped_prompt.to_string(),
+            };
+            label.set_markup(&markup);
             let _ = info.tool; // reserved for future per-tool styling
         })
     };
