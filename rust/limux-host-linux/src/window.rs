@@ -1724,6 +1724,94 @@ fn session_transcript_bytes(transcript_path: &str) -> Option<u64> {
     std::fs::metadata(transcript_path).ok().map(|m| m.len())
 }
 
+// ---- Shared status-dot pulse driver ------------------------------------
+// Every "working"/"waiting" status dot (workspace rows + session rows) breathes
+// from ONE timer with a single shared clock, so they pulse in unison instead of
+// each running its own out-of-phase CSS animation. New dots join the current
+// phase the instant they're registered. The timer ticks only while at least one
+// registered dot is actually pulsing and stops itself otherwise; for non-pulsing
+// dots set_opacity(1.0) is a no-op (no redraw). Cheaper than N independent
+// ~60fps CSS animations — one ~20fps timer driving only the dots that pulse.
+struct PulseState {
+    dots: Vec<glib::WeakRef<gtk::Widget>>,
+    source: Option<glib::SourceId>,
+    start: Option<std::time::Instant>,
+}
+
+thread_local! {
+    static PULSE: RefCell<PulseState> = RefCell::new(PulseState {
+        dots: Vec::new(),
+        source: None,
+        start: None,
+    });
+}
+
+fn dot_is_pulsing(w: &gtk::Widget) -> bool {
+    w.has_css_class("limux-recent-dot-working")
+        || w.has_css_class("limux-recent-dot-waiting")
+        || w.has_css_class("limux-notify-dot-working")
+        || w.has_css_class("limux-notify-dot-waiting")
+}
+
+/// Add a dot widget to the shared pulse set. Idempotency isn't required — dead
+/// weak refs are pruned on the next tick — but only register dots that can
+/// pulse (working/waiting); a static unread/hidden dot never needs it.
+fn register_pulse_dot(widget: &impl IsA<gtk::Widget>) {
+    let weak = widget.upcast_ref::<gtk::Widget>().downgrade();
+    PULSE.with(|p| p.borrow_mut().dots.push(weak));
+}
+
+/// Start the pulse timer if it isn't already running. Called whenever a dot
+/// becomes (or is created) pulsing. Safe to call repeatedly.
+fn ensure_pulse_running() {
+    PULSE.with(|p| {
+        let mut st = p.borrow_mut();
+        if st.source.is_some() {
+            return;
+        }
+        st.start = Some(std::time::Instant::now());
+        st.source = Some(glib::timeout_add_local(
+            std::time::Duration::from_millis(50),
+            pulse_tick,
+        ));
+    });
+}
+
+fn pulse_tick() -> glib::ControlFlow {
+    PULSE.with(|p| {
+        let mut st = p.borrow_mut();
+        let elapsed = st.start.map(|s| s.elapsed().as_secs_f64()).unwrap_or(0.0);
+        // One shared breathe — 1.0 → 0.35 → 1.0 over PERIOD seconds — applied to
+        // every pulsing dot, so they're always in phase.
+        const PERIOD: f64 = 1.3;
+        let phase = (elapsed % PERIOD) / PERIOD;
+        let wave = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * phase).cos();
+        let opacity = 1.0 - 0.65 * wave;
+        let mut any_pulsing = false;
+        st.dots.retain(|weak| match weak.upgrade() {
+            Some(w) => {
+                if dot_is_pulsing(&w) {
+                    any_pulsing = true;
+                    w.set_opacity(opacity);
+                } else {
+                    w.set_opacity(1.0);
+                }
+                true
+            }
+            None => false,
+        });
+        if any_pulsing {
+            glib::ControlFlow::Continue
+        } else {
+            // Nothing pulsing — drop the timer (GLib removes it on Break) and
+            // let register/reconcile re-arm it when a dot starts again.
+            st.source = None;
+            st.start = None;
+            glib::ControlFlow::Break
+        }
+    })
+}
+
 fn build_recent_session_row(
     state: &State,
     session: &crate::limux_tab_sidecar::RecentSession,
@@ -1770,12 +1858,42 @@ fn build_recent_session_row(
 
     let title_label = gtk::Label::builder()
         .xalign(0.0)
+        .hexpand(true)
         .ellipsize(gtk::pango::EllipsizeMode::End)
         .single_line_mode(true)
         .build();
     title_label.set_text(&session.title);
     title_label.add_css_class("limux-recent-row-title");
-    labels.append(&title_label);
+    // Status bullet prepended to the title (waiting=red > unread=blue >
+    // working=amber), matching the workspace dots. A real widget (not markup)
+    // so working/waiting can pulse like the main sidebar; idle rows get no dot
+    // and no leading space — just the plain title. Tight class margins keep it
+    // flush on the title line instead of forming a separate column.
+    let dot_class = if waiting {
+        Some("limux-recent-dot-waiting")
+    } else if unread {
+        Some("limux-recent-dot-unread")
+    } else if working {
+        Some("limux-recent-dot-working")
+    } else {
+        None
+    };
+    if let Some(class) = dot_class {
+        let title_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let dot = gtk::Label::new(Some("\u{25CF}"));
+        dot.set_valign(gtk::Align::Center);
+        dot.add_css_class(class);
+        // working/waiting breathe via the shared driver; unread is static.
+        if working || waiting {
+            register_pulse_dot(&dot);
+            ensure_pulse_running();
+        }
+        title_row.append(&dot);
+        title_row.append(&title_label);
+        labels.append(&title_row);
+    } else {
+        labels.append(&title_label);
+    }
 
     let desc = if session.description.is_empty() {
         "(no prompts yet)".to_string()
@@ -2033,6 +2151,9 @@ fn reconcile_attention_highlight(
     };
 
     let mut any_attn = false;
+    // Whether any workspace dot ends up working/waiting this pass — used to
+    // (re)arm the shared pulse timer, since these dots are persistent widgets.
+    let mut any_pulse = false;
     for ws in s.workspaces.iter() {
         let tab_ids = pane::workspace_tab_ids(&ws.root);
         let mut row_attn = false;
@@ -2085,7 +2206,11 @@ fn reconcile_attention_highlight(
             "limux-notify-dot-hidden",
             !want_waiting && !want_unread && !want_working,
         );
+        any_pulse |= want_waiting || want_working;
         any_attn |= row_attn;
+    }
+    if any_pulse {
+        ensure_pulse_running();
     }
     // Taskbar urgency: ask Plasma/KWin to highlight the limux entry when an
     // agent has *finished* a turn (any_attn) and the window is unfocused.
@@ -2661,6 +2786,10 @@ fn build_sidebar_row(name: &str, folder_path: Option<&str>) -> SidebarRowWidgets
 
     let notify_dot = gtk::Label::builder().label("\u{25CF}").build();
     notify_dot.add_css_class("limux-notify-dot-hidden");
+    // Persistent dot: register once with the shared pulse driver. It only
+    // breathes while it actually carries a working/waiting class (reconcile
+    // re-arms the timer then); otherwise the driver leaves it at full opacity.
+    register_pulse_dot(&notify_dot);
 
     let name_label = gtk::Label::builder()
         .label(name)

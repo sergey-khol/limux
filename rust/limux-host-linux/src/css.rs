@@ -199,37 +199,47 @@ row:selected .limux-ws-power-btn:checked {
     margin-left: 4px;
     margin-right: 6px;
 }
-/* Working dot: gentle breathing pulse. Animates only `opacity`, which GTK
- * composites on the GPU without relayout/repaint — no measurable cost even
- * with several workspaces pulsing at once. */
+/* Working & waiting dots pulse via a SINGLE shared Rust driver (see the pulse
+ * driver in window.rs), not per-widget CSS animations — so every dot breathes
+ * in unison and new dots join the current phase. These classes set only the
+ * color; the opacity breathe is applied centrally via set_opacity. */
 .limux-notify-dot-working {
     color: #e5a50a;
     font-size: 10px;
     margin-left: 4px;
     margin-right: 6px;
-    animation: limux-dot-pulse 1.4s ease-in-out infinite;
 }
-@keyframes limux-dot-pulse {
-    0%   { opacity: 1; }
-    50%  { opacity: 0.35; }
-    100% { opacity: 1; }
-}
-/* Waiting dot: agent is mid-turn but blocked on a question / permission and
- * needs the user to act. Red, with a brisker pulse than the working dot so it
- * reads as "do something now" rather than "busy". Same opacity-only animation,
- * so still GPU-cheap. */
 .limux-notify-dot-waiting {
     color: #e01b24;
     font-size: 10px;
     margin-left: 4px;
     margin-right: 6px;
-    animation: limux-dot-pulse 0.9s ease-in-out infinite;
 }
 .limux-notify-dot-hidden {
     color: transparent;
     font-size: 10px;
     margin-left: 4px;
     margin-right: 6px;
+}
+/* Inline status bullet prepended to a session-row title (Recent Sessions +
+ * per-workspace rows). Same hues as the sidebar notify dot, but a tighter,
+ * smaller bullet with no left margin so it sits flush on the title line rather
+ * than forming its own column. Working/waiting are pulsed by the shared driver
+ * (window.rs); unread is a static blue. */
+.limux-recent-dot-unread {
+    color: @accent_bg_color;
+    font-size: 9px;
+    margin-right: 5px;
+}
+.limux-recent-dot-working {
+    color: #e5a50a;
+    font-size: 9px;
+    margin-right: 5px;
+}
+.limux-recent-dot-waiting {
+    color: #e01b24;
+    font-size: 9px;
+    margin-right: 5px;
 }
 .limux-notify-msg {
     color: alpha(@window_fg_color, 0.35);
