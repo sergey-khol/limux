@@ -284,7 +284,11 @@ pub const PANE_CSS: &str = r#"
     border: none;
     border-radius: 0;
     padding: 5px 5px 5px 12px;
-    color: alpha(@window_fg_color, 0.5);
+    /* Inactive tabs are dimmed hard so the active one is unmistakable even when
+       several tabs carry custom colors — focus reads from contrast, not shape.
+       See the per-tab colored-tab provider in apply_tab_color_visual for the
+       matching muted-vs-vivid background treatment. */
+    color: alpha(@window_fg_color, 0.4);
     min-height: 0;
     font-size: 14px;
 }
@@ -299,7 +303,7 @@ pub const PANE_CSS: &str = r#"
 }
 .limux-tab-active {
     color: @window_fg_color;
-    background: alpha(@window_fg_color, 0.08);
+    background: alpha(@window_fg_color, 0.14);
 }
 .limux-tab-close {
     background: none;
@@ -1326,11 +1330,13 @@ fn build_session_bar(
     bar.add_css_class("limux-session-bar");
     bar.set_visible(false);
 
+    // Order in the bar: Fork, Open in IDE, then the "Last prompt" text. The
+    // label is created up front (the refresh closure captures it) but appended
+    // last so the two action buttons sit flush-left and the text follows them.
     let last_prompt_label = gtk::Label::new(None);
     last_prompt_label.add_css_class("limux-session-bar-time");
     last_prompt_label.set_xalign(0.0);
     last_prompt_label.set_hexpand(true);
-    bar.append(&last_prompt_label);
 
     let fork_btn = gtk::Button::with_label("Fork");
     fork_btn.add_css_class("flat");
@@ -1378,6 +1384,8 @@ fn build_session_bar(
         });
     }
     bar.append(&ide_btn);
+
+    bar.append(&last_prompt_label);
 
     let refresh: Rc<dyn Fn()> = {
         let label = last_prompt_label.clone();
@@ -2314,12 +2322,18 @@ fn apply_tab_color_visual(entry: &mut TabEntry) {
 
     if let Some(color) = entry.custom_color.as_deref() {
         let safe = crate::css::sanitize_css_color(color);
-        // :hover rule must sit last so it wins over the inactive base.
+        // "Dim the rest": inactive colored tabs are muted (the hue is mixed
+        // halfway toward the window background, so it stays identifiable but
+        // grayed) and only lightly filled; the active tab keeps the full,
+        // vivid color at a much stronger alpha. The widened saturation + alpha
+        // gap — plus the dimmer inactive text from `.limux-tab` — makes the
+        // focused tab obvious without any extra border/underline shape.
+        // Source order matters: each :hover sits after its base so it wins.
         let css = format!(
-            "box {{ background: alpha({c}, 0.18); }}\n\
-             box.limux-tab-active {{ background: alpha({c}, 0.40); }}\n\
-             box:hover {{ background: alpha({c}, 0.28); }}\n\
-             box.limux-tab-active:hover {{ background: alpha({c}, 0.48); }}\n",
+            "box {{ background: alpha(mix({c}, @window_bg_color, 0.5), 0.22); }}\n\
+             box:hover {{ background: alpha(mix({c}, @window_bg_color, 0.35), 0.30); }}\n\
+             box.limux-tab-active {{ background: alpha({c}, 0.50); }}\n\
+             box.limux-tab-active:hover {{ background: alpha({c}, 0.60); }}\n",
             c = safe,
         );
         provider.load_from_data(&css);
