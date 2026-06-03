@@ -499,24 +499,34 @@ row:selected .limux-ws-idea-btn image,
 /* Bottom strip on agent (Claude/Codex) tabs. Hidden on plain shells.
  * Sits under the terminal surface; visually a thin status line. */
 .limux-session-bar {
-    padding: 2px 8px;
+    /* Asymmetric vertical padding (3px top / 1px bottom) nudges every child —
+     * buttons and status text alike — 1px toward the bottom edge. */
+    padding: 3px 8px 1px 8px;
     background-color: alpha(@window_fg_color, 0.05);
     border-bottom: 1px solid alpha(@window_fg_color, 0.10);
 }
 .limux-session-bar-time {
     color: alpha(@window_fg_color, 0.55);
-    font-size: 11px;
+    font-size: 12px;
 }
 .limux-session-bar-button {
     min-height: 0;
     min-width: 0;
     padding: 1px 8px;
-    font-size: 11px;
+    font-size: 12px;
     color: alpha(@window_fg_color, 0.7);
 }
 .limux-session-bar-button:hover {
     color: @window_fg_color;
     background-color: alpha(@window_fg_color, 0.12);
+}
+.limux-session-bar-cwd {
+    margin-left: 6px;
+    margin-right: 6px;
+}
+.limux-session-bar-cwd:hover {
+    color: @window_fg_color;
+    text-decoration: underline;
 }
 "#;
 

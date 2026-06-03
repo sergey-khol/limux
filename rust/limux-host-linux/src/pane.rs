@@ -1252,6 +1252,9 @@ struct GitDiffEntry {
     /// Formatted segment as red/green Pango markup (green `+N`, red `-N`), or
     /// `None` for a clean tree / no commits / not-yet-computed.
     text: Option<String>,
+    /// Current branch name (or short SHA when detached); `None` outside a repo
+    /// or before the first compute.
+    branch: Option<String>,
     /// Did the last compute find a git work tree? Non-repos aren't polled.
     repo: bool,
     /// cwd the cached value was computed for — a change forces a recompute.
@@ -1267,6 +1270,10 @@ thread_local! {
 
 fn git_diffstat_text(tab_id: &str) -> Option<String> {
     GIT_DIFFSTATS.with(|m| m.borrow().get(tab_id).and_then(|e| e.text.clone()))
+}
+
+fn git_branch_text(tab_id: &str) -> Option<String> {
+    GIT_DIFFSTATS.with(|m| m.borrow().get(tab_id).and_then(|e| e.branch.clone()))
 }
 
 /// Decide whether to recompute this tab's git diff stats and, if so, run git on
@@ -1302,6 +1309,7 @@ fn maybe_refresh_git_diffstat(tab_id: &str, cwd: Option<&str>, visible: bool) {
         let mut map = m.borrow_mut();
         let entry = map.entry(tab_id.to_string()).or_insert_with(|| GitDiffEntry {
             text: None,
+            branch: None,
             repo: true,
             cwd: cwd.to_string(),
             last_run: now,
@@ -1318,13 +1326,14 @@ fn maybe_refresh_git_diffstat(tab_id: &str, cwd: Option<&str>, visible: bool) {
     let spawned = std::thread::Builder::new()
         .name("limux-gitstat".into())
         .spawn(move || {
-            let (repo, text) = compute_git_diffstat(&cwd_owned);
+            let (repo, text, branch) = compute_git_diffstat(&cwd_owned);
             context.invoke(move || {
                 GIT_DIFFSTATS.with(|m| {
                     if let Some(e) = m.borrow_mut().get_mut(&tab_id_owned) {
                         e.in_flight = false;
                         e.repo = repo;
                         e.text = text;
+                        e.branch = branch;
                     }
                 });
                 refresh_session_bar(&tab_id_owned);
@@ -1341,10 +1350,11 @@ fn maybe_refresh_git_diffstat(tab_id: &str, cwd: Option<&str>, visible: bool) {
     }
 }
 
-/// Runs on a worker thread. Returns `(is_repo, formatted_stats)`. Total
-/// uncommitted change vs HEAD (staged + unstaged tracked files); untracked
-/// files aren't counted, matching `git diff`.
-fn compute_git_diffstat(cwd: &str) -> (bool, Option<String>) {
+/// Runs on a worker thread. Returns `(is_repo, formatted_stats, branch)`. The
+/// stats are the total uncommitted change vs HEAD (staged + unstaged tracked
+/// files); untracked files aren't counted, matching `git diff`. `branch` is the
+/// current branch name, or a short SHA when HEAD is detached.
+fn compute_git_diffstat(cwd: &str) -> (bool, Option<String>, Option<String>) {
     // Detect the repo explicitly: outside a work tree `git diff` falls back to
     // --no-index and emits a locale-dependent usage error (not a clean
     // "not a git repository" string), so parsing diff's stderr is unreliable.
@@ -1355,20 +1365,56 @@ fn compute_git_diffstat(cwd: &str) -> (bool, Option<String>) {
         .map(|o| o.status.success() && o.stdout.starts_with(b"true"))
         .unwrap_or(false);
     if !is_repo {
-        return (false, None);
+        return (false, None, None);
     }
+    let branch = compute_git_branch(cwd);
     // --no-optional-locks: never take the index lock, so polling can't race a
     // real git command in that worktree.
     let output = std::process::Command::new("git")
         .args(["--no-optional-locks", "-C", cwd, "diff", "--shortstat", "HEAD"])
         .output();
     match output {
-        Ok(o) if o.status.success() => {
-            (true, format_shortstat(&String::from_utf8_lossy(&o.stdout)))
-        }
+        Ok(o) if o.status.success() => (
+            true,
+            format_shortstat(&String::from_utf8_lossy(&o.stdout)),
+            branch,
+        ),
         // In a repo but diff failed (e.g. unborn HEAD, no commits yet) — still a
         // repo (so polling continues), just no stats to show.
-        _ => (true, None),
+        _ => (true, None, branch),
+    }
+}
+
+/// Current branch name for `cwd`, or a short SHA when HEAD is detached. `None`
+/// only on outright git failure (e.g. unborn HEAD with no commits).
+fn compute_git_branch(cwd: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    if name != "HEAD" {
+        return Some(name); // on a branch
+    }
+    // Detached HEAD — show the short commit instead of the literal "HEAD".
+    let sha = std::process::Command::new("git")
+        .args(["-C", cwd, "rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()?;
+    if !sha.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&sha.stdout).trim().to_string();
+    if sha.is_empty() {
+        None
+    } else {
+        Some(format!("@{sha}"))
     }
 }
 
@@ -1378,10 +1424,11 @@ fn compute_git_diffstat(cwd: &str) -> (bool, Option<String>) {
 /// or deletions (clean tree). The result is fed straight to `Label::set_markup`.
 fn format_shortstat(s: &str) -> Option<String> {
     /// Insertions green, deletions red — saturated mid-bright hues (not pastel,
-    /// not dark) for strong contrast against the dark bar. Rendered bold and a
-    /// step larger than the dim 11px time text so the numbers stand out.
-    const ADD_COLOR: &str = "#33d17a";
-    const DEL_COLOR: &str = "#ff6b6b";
+    /// not dark) for strong contrast against the dark bar. Forced opaque
+    /// (alpha="100%") so the dim bar text color's 0.55 alpha doesn't wash them
+    /// out, and at the bar's normal size to match the rest of the status.
+    const ADD_COLOR: &str = "#1ed760";
+    const DEL_COLOR: &str = "#ff4040";
     let mut ins: u64 = 0;
     let mut del: u64 = 0;
     for part in s.split(',') {
@@ -1404,12 +1451,12 @@ fn format_shortstat(s: &str) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if ins > 0 {
         parts.push(format!(
-            "<span foreground=\"{ADD_COLOR}\" weight=\"bold\" size=\"larger\">+{ins}</span>"
+            "<span foreground=\"{ADD_COLOR}\" alpha=\"90%\">+{ins}</span>"
         ));
     }
     if del > 0 {
         parts.push(format!(
-            "<span foreground=\"{DEL_COLOR}\" weight=\"bold\" size=\"larger\">-{del}</span>"
+            "<span foreground=\"{DEL_COLOR}\" alpha=\"90%\">-{del}</span>"
         ));
     }
     Some(parts.join(" "))
@@ -1463,9 +1510,28 @@ fn launch_idea_at(cwd: &str) {
         .spawn();
 }
 
+/// Open `cwd` in the desktop file manager. Prefers Dolphin (KDE); falls back to
+/// `xdg-open` so it still works if Dolphin isn't installed.
+fn open_in_file_manager(cwd: &str) {
+    let spawn = |cmd: &str, arg: &str| {
+        std::process::Command::new(cmd)
+            .arg(arg)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    };
+    if spawn("dolphin", cwd).is_ok() {
+        return;
+    }
+    if let Err(e) = spawn("xdg-open", cwd) {
+        eprintln!("limux: failed to open file manager for {cwd}: {e}");
+    }
+}
+
 /// "512 B" / "8.3 KB" / "1.2 MB". Binary units (1024). Sub-KB stays exact;
 /// KB/MB show one decimal so a growing transcript visibly ticks.
-pub(crate) fn humanize_bytes(bytes: u64) -> String {
+fn humanize_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
     let b = bytes as f64;
@@ -1499,6 +1565,25 @@ fn humanize_relative(past: std::time::SystemTime) -> String {
     }
 }
 
+/// Abbreviate an absolute cwd for the session bar: the home directory becomes
+/// `~` (e.g. `/home/serg/dev/limux` → `~/dev/limux`). Non-home paths pass
+/// through unchanged. The label middle-ellipsizes, so long paths still keep
+/// their leaf directory visible.
+fn abbreviate_cwd(cwd: &str) -> String {
+    if let Some(home) = dirs::home_dir() {
+        let home = home.to_string_lossy();
+        if cwd == home {
+            return "~".to_string();
+        }
+        if let Some(rest) = cwd.strip_prefix(home.as_ref()) {
+            if rest.starts_with('/') {
+                return format!("~{rest}");
+            }
+        }
+    }
+    cwd.to_string()
+}
+
 /// Builds the bottom-of-tab strip: "Last prompt: 5m ago" on the left,
 /// Fork + Open-in-IDE buttons on the right. Hidden when the tab has no
 /// agent sidecar — registration is unconditional so a fresh agent session
@@ -1512,13 +1597,45 @@ fn build_session_bar(
     bar.add_css_class("limux-session-bar");
     bar.set_visible(false);
 
-    // Order in the bar: Fork, Open in IDE, then the "Last prompt" text. The
-    // label is created up front (the refresh closure captures it) but appended
-    // last so the two action buttons sit flush-left and the text follows them.
-    let last_prompt_label = gtk::Label::new(None);
-    last_prompt_label.add_css_class("limux-session-bar-time");
-    last_prompt_label.set_xalign(0.0);
-    last_prompt_label.set_hexpand(true);
+    // Order in the bar: Fork, Open in IDE, then the status — all flush-left:
+    // `status_label` (branch + diff-stats, branch hugging the +/-), then
+    // `cwd_label`, then `time_label` (activity time + transcript size) last.
+    //
+    // Only the cwd label middle-ellipsizes, so when the bar is narrow the path
+    // truncates in its middle (leaf dir stays visible) and the branch/stats/time
+    // around it always render in full. Nothing expands, so it all stays packed
+    // to the left with any slack trailing off the right end.
+    let status_label = gtk::Label::new(None);
+    status_label.add_css_class("limux-session-bar-time");
+    status_label.set_xalign(0.0);
+    status_label.set_hexpand(false);
+
+    let cwd_label = gtk::Label::new(None);
+    cwd_label.add_css_class("limux-session-bar-time");
+    cwd_label.add_css_class("limux-session-bar-cwd");
+    cwd_label.set_xalign(0.0);
+    cwd_label.set_hexpand(false);
+    cwd_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    cwd_label.set_cursor_from_name(Some("pointer"));
+    cwd_label.set_tooltip_text(Some("Open this directory in the file manager"));
+    {
+        // Click the cwd → open its folder in the file manager (Dolphin). Read
+        // the cwd live from term_cwd so it tracks the tab's current directory.
+        let term_cwd = term_cwd.clone();
+        let click = gtk::GestureClick::new();
+        click.connect_released(move |gesture, _, _, _| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            if let Some(cwd) = term_cwd.borrow().clone() {
+                open_in_file_manager(&cwd);
+            }
+        });
+        cwd_label.add_controller(click);
+    }
+
+    let time_label = gtk::Label::new(None);
+    time_label.add_css_class("limux-session-bar-time");
+    time_label.set_xalign(0.0);
+    time_label.set_hexpand(false);
 
     let fork_btn = gtk::Button::with_label("Fork");
     fork_btn.add_css_class("flat");
@@ -1567,10 +1684,14 @@ fn build_session_bar(
     }
     bar.append(&ide_btn);
 
-    bar.append(&last_prompt_label);
+    bar.append(&status_label);
+    bar.append(&cwd_label);
+    bar.append(&time_label);
 
     let refresh: Rc<dyn Fn()> = {
-        let label = last_prompt_label.clone();
+        let label = status_label.clone();
+        let cwd_label = cwd_label.clone();
+        let time_label = time_label.clone();
         let bar = bar.clone();
         let fork_btn = fork_btn.clone();
         let tab_id = tab_id.to_string();
@@ -1593,19 +1714,35 @@ fn build_session_bar(
             }
             // Kick a throttled, off-main-thread git diff for the tab's cwd (only
             // when this bar is actually on screen). The git subprocess never
-            // blocks this closure; the value shown is whatever the last completed
-            // compute cached (already-formatted, red/green Pango markup).
+            // blocks this closure; the values shown (diff stats + branch) are
+            // whatever the last completed compute cached.
             let cwd = term_cwd.borrow().clone();
             maybe_refresh_git_diffstat(&tab_id, cwd.as_deref(), bar.is_mapped());
-            // Diff stats sit to the LEFT of the prompt text, separated by a gap
-            // (no middle-dot). The prompt is markup-escaped (the git segment is
-            // trusted markup we built).
-            let escaped_prompt = glib::markup_escape_text(&prompt);
-            let markup = match git_diffstat_text(&tab_id) {
-                Some(git) => format!("{git}    {escaped_prompt}"),
-                None => escaped_prompt.to_string(),
+
+            // Status (flush-left): branch then the +/- diff stats — branch sits
+            // right next to the stats since both are git context. Both are
+            // trusted markup we build.
+            let mut status_parts: Vec<String> = Vec::new();
+            if let Some(branch) = git_branch_text(&tab_id) {
+                let branch = glib::markup_escape_text(&branch);
+                status_parts.push(format!(
+                    "<span foreground=\"#a76bff\" alpha=\"90%\">\u{2387} {branch}</span>"
+                ));
+            }
+            if let Some(git) = git_diffstat_text(&tab_id) {
+                status_parts.push(git);
+            }
+            label.set_markup(&status_parts.join("    "));
+
+            // cwd next, then the activity time + size last. cwd is markup-escaped
+            // and the only ellipsizing label, so a long path yields width to keep
+            // the trailing time visible.
+            let cwd_markup = match &cwd {
+                Some(cwd) => glib::markup_escape_text(&abbreviate_cwd(cwd)).to_string(),
+                None => String::new(),
             };
-            label.set_markup(&markup);
+            cwd_label.set_markup(&cwd_markup);
+            time_label.set_text(&prompt);
             let _ = info.tool; // reserved for future per-tool styling
         })
     };
