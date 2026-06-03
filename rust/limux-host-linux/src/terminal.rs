@@ -53,6 +53,8 @@ struct SurfaceEntry {
     on_bell: Option<Box<BellCallback>>,
     on_close: Option<Box<VoidCallback>>,
     on_command_finished: Option<Box<VoidCallback>>,
+    /// See `TerminalOptions::close_on_child_exit`.
+    auto_close_on_child_exit: bool,
     clipboard_context: *mut ClipboardContext,
 }
 
@@ -745,8 +747,35 @@ unsafe extern "C" fn ghostty_action_cb(
             // Returning false lets Ghostty show its in-terminal "process
             // exited" message (with wait-after-command=true the surface stays
             // up until a keypress). Tab removal happens later via
-            // close_surface_cb. Do NOT call on_close here — an earlier version
-            // did and tabs vanished the instant any agent exited.
+            // close_surface_cb. Do NOT call on_close here for normal tabs — an
+            // earlier version did and tabs vanished the instant any agent exited.
+            //
+            // EXCEPTION: surfaces flagged `auto_close_on_child_exit` (the
+            // embedded diff viewer — lazygit) collapse their split the moment
+            // their child quits, so pressing `q` in lazygit closes the diff
+            // pane. We run `on_close` on idle (it frees this very surface) and
+            // return true so ghostty skips the "process exited" message.
+            if target.tag == GHOSTTY_TARGET_SURFACE {
+                let surface_key = unsafe { target.target.surface } as usize;
+                let auto_close = SURFACE_MAP.with(|map| {
+                    map.borrow()
+                        .get(&surface_key)
+                        .map(|entry| entry.auto_close_on_child_exit)
+                        .unwrap_or(false)
+                });
+                if auto_close {
+                    glib::idle_add_local_once(move || {
+                        SURFACE_MAP.with(|map| {
+                            if let Some(entry) = map.borrow().get(&surface_key) {
+                                if let Some(cb) = &entry.on_close {
+                                    cb();
+                                }
+                            }
+                        });
+                    });
+                    return true;
+                }
+            }
             false
         }
         GHOSTTY_ACTION_COMMAND_FINISHED => {
@@ -1057,6 +1086,11 @@ pub struct TerminalOptions {
     /// Upstream `1295d12`.
     pub extra_env: Vec<(String, String)>,
     pub command: Option<String>,
+    /// When true, the surface collapses itself the instant its child process
+    /// exits (via `on_close`) instead of showing ghostty's "process exited"
+    /// message. Used by the embedded diff viewer (lazygit) so quitting it (`q`)
+    /// closes the split. Normal terminal/agent tabs leave this false.
+    pub close_on_child_exit: bool,
 }
 
 pub(crate) fn default_font_size() -> f32 {
@@ -1088,6 +1122,7 @@ pub fn create_terminal(
     let hover_focus = options.hover_focus;
     let extra_env = options.extra_env.clone();
     let resume_command = options.command.clone();
+    let close_on_child_exit = options.close_on_child_exit;
     let callbacks = Rc::new(RefCell::new(callbacks));
     let surface_cell: Rc<RefCell<Option<ghostty_surface_t>>> = Rc::new(RefCell::new(None));
     let pending_actions: Rc<RefCell<Vec<PendingSurfaceAction>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1372,6 +1407,7 @@ pub fn create_terminal(
                                 (callbacks.on_command_finished)();
                             }
                         })),
+                        auto_close_on_child_exit: close_on_child_exit,
                         clipboard_context,
                     },
                 );

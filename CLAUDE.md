@@ -150,6 +150,54 @@ Codex only gets the `attention` half today (its `notify` script flips `attention
 - `rust/limux-host-linux/src/limux_tab_sidecar.rs` — `Sidecar.state`, `AttentionEntry { attention, state }`, `read_attention_entries` filter (returns sidecars with `attention=true` OR `state=="working"`).
 - `rust/limux-host-linux/src/window.rs` — `reconcile_attention_highlight` applies `limux-ws-attention` / `limux-ws-working` classes to `ws.sidebar_row`. `build_recent_session_row` applies them to the Recent row button. `refresh_recent_sessions_section` / `refresh_workspace_sessions` build matching `unread` + `working` sets. CSS at `row.limux-ws-…` + `.limux-recent-row.limux-ws-…`.
 
+## Local feature: Embedded diff split (lazygit) on the agent session bar
+
+Clicking the **branch / +/- diff-stats** text in an agent tab's session bar opens an
+**embedded diff viewer split** to the right of the agent terminal — inside the *same
+tab*, not a new tab. It runs `lazygit` (whose Files panel lists the changed files;
+selecting one shows its diff, rendered through `delta` so it matches the in-session
+diff look). Clicking the stats again toggles it closed.
+
+**Why a GtkPaned wrap, not a new tab** — each terminal tab's content is
+`Box[ session_bar, GtkPaned[ start = agent terminal.overlay ] ]`. The agent's
+GLArea is the paned's **start child from creation**, so opening/closing the diff
+split only adds/removes the *end* child and never reparents the live GLArea —
+reparenting a realized GLArea is the fragile op limux otherwise rebuilds the whole
+split tree to avoid (see `split_tree.rs`). The split is **transient**: never
+persisted, so a restored tab comes back as just the agent terminal (no
+`session.json` / `TabContentState` schema change).
+
+**Close = `q`** — the lazygit surface is created with `TerminalOptions.close_on_child_exit = true`.
+That flag rides into `SurfaceEntry.auto_close_on_child_exit`; the
+`GHOSTTY_ACTION_SHOW_CHILD_EXITED` handler in `terminal.rs` checks it and, for that
+one surface only, runs `on_close` (collapse the split + refocus the agent) and
+returns `true` so ghostty skips its "process exited" overlay. **Normal agent/terminal
+tabs leave the flag false** — do not flip the global return value of that handler
+back to anything other than `false` for them (tabs would vanish on any child exit;
+see the older gotcha in the session-resume section). No GTK-level ESC interception:
+lazygit owns ESC for its own panel navigation.
+
+**External dependencies (outside this repo, on the dev machine):**
+- `delta` (git-delta, via Homebrew) + git config: `core.pager = delta`,
+  `interactive.diffFilter = delta --color-only`, `delta.navigate/line-numbers/dark/hyperlinks`,
+  `merge.conflictStyle = zdiff3`. Powers both the embedded view and plain `git diff`.
+- `lazygit` (via Homebrew) + `~/.config/lazygit/config.yml`:
+  - `git.pagers` (array form — lazygit ≥ 0.61 uses `pagers:`, *not* `paging:`) → `delta --dark --paging=never`.
+  - `gui.screenMode: half` + `gui.enlargedSideViewLocation: top` → only the Files
+    panel + diff, stacked Files-on-top. The Files/diff ratio is **hardcoded** in
+    lazygit to ~1:2 (Files ~33%) when other panels are hidden — `expandedSidePanelWeight`
+    is ignored in screen mode, so that ratio is not configurable without un-hiding
+    the other panels (`getMidSectionWeights` in lazygit's `window_arrangement_helper.go`).
+  - `gui.showCommandLog: false`, `gui.portraitMode: always`.
+
+**Files involved**
+- `rust/limux-host-linux/src/pane.rs` — `toggle_delta_split` / `close_delta_split` /
+  `make_delta_callbacks`; the `GtkPaned` wrap + `on_diff` closure in `add_terminal_tab_inner`;
+  the clickable `status_label` (class `limux-session-bar-diff`) in `build_session_bar`.
+- `rust/limux-host-linux/src/terminal.rs` — `TerminalOptions.close_on_child_exit`,
+  `SurfaceEntry.auto_close_on_child_exit`, the `SHOW_CHILD_EXITED` auto-close branch.
+- `rust/limux-host-linux/src/css.rs` — `.limux-session-bar-diff:hover`.
+
 ## Don't
 
 - Don't re-run `sudo dnf install` for build deps without first confirming a missing package via `pkg-config` — they are all already installed.

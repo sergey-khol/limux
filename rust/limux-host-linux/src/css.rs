@@ -528,6 +528,10 @@ row:selected .limux-ws-idea-btn image,
     color: @window_fg_color;
     text-decoration: underline;
 }
+/* Branch + diff-stats label — clickable: toggles the embedded delta view. */
+.limux-session-bar-diff:hover {
+    text-decoration: underline;
+}
 "#;
 
 pub(crate) fn build_window_css(background_opacity: f64) -> String {

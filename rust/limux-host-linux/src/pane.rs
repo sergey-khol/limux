@@ -1584,6 +1584,123 @@ fn abbreviate_cwd(cwd: &str) -> String {
     cwd.to_string()
 }
 
+/// Open (or close, if already open) an embedded `delta` diff viewer to the
+/// right of an agent terminal, inside the same tab. Triggered by clicking the
+/// branch / +/- diff-stats in the session bar. Transient — never persisted, so
+/// a restored tab always comes back as just the agent terminal.
+fn toggle_delta_split(
+    split_paned: &gtk::Paned,
+    term_cwd: &Rc<RefCell<Option<String>>>,
+    delta_slot: &Rc<RefCell<Option<gtk::Widget>>>,
+    hover_focus: &Rc<dyn Fn() -> bool>,
+    saved_font_size: Option<f32>,
+    agent_handle: &terminal::TerminalHandle,
+) {
+    // Already open → toggle closed.
+    if delta_slot.borrow().is_some() {
+        close_delta_split(split_paned, delta_slot, agent_handle);
+        return;
+    }
+    let Some(cwd) = term_cwd.borrow().clone() else {
+        return;
+    };
+    // lazygit: a TUI whose Files panel lists the changed files (click or
+    // arrow-select one → its diff fills the main panel, rendered through `delta`
+    // per ~/.config/lazygit/config.yml so it keeps the delta look). Mouse is on.
+    // No trailing shell: quitting lazygit (`q`) exits the child, and the surface
+    // is flagged `close_on_child_exit` so that collapses the split (see the
+    // GHOSTTY_ACTION_SHOW_CHILD_EXITED handler in terminal.rs). ESC is left for
+    // lazygit's own use; close from outside via the diff-stats toggle.
+    let command = "lazygit".to_string();
+    let callbacks = make_delta_callbacks(split_paned, delta_slot, agent_handle);
+    let term = terminal::create_terminal(
+        Some(&cwd),
+        terminal::TerminalOptions {
+            hover_focus: hover_focus.clone(),
+            saved_font_size,
+            extra_env: Vec::new(),
+            command: Some(command),
+            close_on_child_exit: true,
+        },
+        callbacks,
+    );
+    term.overlay.set_hexpand(true);
+    term.overlay.set_vexpand(true);
+
+    split_paned.set_end_child(Some(&term.overlay));
+    *delta_slot.borrow_mut() = Some(term.overlay.clone().upcast());
+
+    // Even 50/50 split. The tab is visible when its session bar is clicked, so
+    // the paned is normally already allocated; fall back to an idle tick if not.
+    let half = |paned: &gtk::Paned| {
+        let w = paned.width();
+        if w > 0 {
+            paned.set_position(w / 2);
+            true
+        } else {
+            false
+        }
+    };
+    if !half(split_paned) {
+        let split_paned = split_paned.clone();
+        glib::idle_add_local_once(move || {
+            half(&split_paned);
+        });
+    }
+    term.handle.focus_surface();
+}
+
+/// Collapse the embedded delta split: drop limux's last ref to the delta
+/// overlay (its `connect_destroy` in terminal.rs then frees the ghostty
+/// surface) and return focus to the agent terminal. Idempotent — guarded on the
+/// slot so the ESC controller and the surface's own `on_close` can't double-fire.
+fn close_delta_split(
+    split_paned: &gtk::Paned,
+    delta_slot: &Rc<RefCell<Option<gtk::Widget>>>,
+    agent_handle: &terminal::TerminalHandle,
+) {
+    if delta_slot.borrow().is_none() {
+        return;
+    }
+    split_paned.set_end_child(gtk::Widget::NONE);
+    *delta_slot.borrow_mut() = None;
+    agent_handle.focus_surface();
+}
+
+/// Callbacks for the secondary `delta` surface in an embedded diff split. Most
+/// events are irrelevant for a throwaway viewer; the one that matters is
+/// `on_close` — when the delta shell exits we collapse the split (remove the
+/// paned's end child) instead of closing the whole tab.
+fn make_delta_callbacks(
+    split_paned: &gtk::Paned,
+    delta_slot: &Rc<RefCell<Option<gtk::Widget>>>,
+    agent_handle: &terminal::TerminalHandle,
+) -> TerminalCallbacks {
+    let split_for_close = split_paned.clone();
+    let slot_for_close = delta_slot.clone();
+    let agent_for_close = agent_handle.clone();
+    TerminalCallbacks {
+        on_title_changed: Box::new(|_| {}),
+        on_pwd_changed: Box::new(|_| {}),
+        on_desktop_notification: Box::new(|_, _, _| {}),
+        on_bell: Box::new(|_| {}),
+        on_close: Box::new(move || {
+            let split_paned = split_for_close.clone();
+            let delta_slot = slot_for_close.clone();
+            let agent_handle = agent_for_close.clone();
+            glib::idle_add_local_once(move || {
+                close_delta_split(&split_paned, &delta_slot, &agent_handle);
+            });
+        }),
+        on_command_finished: Box::new(|| {}),
+        on_user_enter: Box::new(|| {}),
+        on_open_browser_here: Box::new(|| {}),
+        on_split_right: Box::new(|| {}),
+        on_split_down: Box::new(|| {}),
+        on_open_keybinds: Box::new(|_| {}),
+    }
+}
+
 /// Builds the bottom-of-tab strip: "Last prompt: 5m ago" on the left,
 /// Fork + Open-in-IDE buttons on the right. Hidden when the tab has no
 /// agent sidecar — registration is unconditional so a fresh agent session
@@ -1592,6 +1709,7 @@ fn build_session_bar(
     tab_id: &str,
     term_cwd: &Rc<RefCell<Option<String>>>,
     pane_outer: &gtk::Box,
+    on_diff: Rc<dyn Fn()>,
 ) -> gtk::Box {
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     bar.add_css_class("limux-session-bar");
@@ -1607,8 +1725,24 @@ fn build_session_bar(
     // to the left with any slack trailing off the right end.
     let status_label = gtk::Label::new(None);
     status_label.add_css_class("limux-session-bar-time");
+    status_label.add_css_class("limux-session-bar-diff");
     status_label.set_xalign(0.0);
     status_label.set_hexpand(false);
+    // Click the branch / +/- diff-stats → toggle an embedded `delta` diff view
+    // split to the right of this agent terminal (handled in add_terminal_tab_inner).
+    status_label.set_cursor_from_name(Some("pointer"));
+    status_label.set_tooltip_text(Some(
+        "Toggle a diff view (lazygit) beside this session",
+    ));
+    {
+        let on_diff = on_diff.clone();
+        let click = gtk::GestureClick::new();
+        click.connect_released(move |gesture, _, _, _| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            on_diff();
+        });
+        status_label.add_controller(click);
+    }
 
     let cwd_label = gtk::Label::new(None);
     cwd_label.add_css_class("limux-session-bar-time");
@@ -1770,7 +1904,7 @@ fn add_terminal_tab_inner(
             .or_else(|| working_directory.map(|cwd| cwd.to_string())),
     ));
     let term_callbacks = make_terminal_callbacks(internals, &tab_id, &title_label, &term_cwd);
-    let hover_focus = {
+    let hover_focus: Rc<dyn Fn() -> bool> = {
         let callbacks = internals.callbacks.clone();
         Rc::new(move || {
             let config = (callbacks.current_config)();
@@ -1805,24 +1939,64 @@ fn add_terminal_tab_inner(
         extra_env.push(("LIMUX_SOCKET".to_string(), sock.to_string()));
     }
 
+    let saved_font_size = (internals.callbacks.current_config)().borrow().font_size;
     let term = terminal::create_terminal(
         working_directory,
         terminal::TerminalOptions {
-            hover_focus,
-            saved_font_size: (internals.callbacks.current_config)().borrow().font_size,
+            hover_focus: hover_focus.clone(),
+            saved_font_size,
             extra_env,
             command: resume_command,
+            close_on_child_exit: false,
         },
         term_callbacks,
     );
     // Wrap the terminal overlay with a vertical container so agent tabs can
     // render a "Last prompt time / Fork / Open in IDE" strip above the
     // surface. The strip hides itself on plain shells via `build_session_bar`.
+    //
+    // The terminal lives as the start child of a horizontal GtkPaned. Its end
+    // child is empty until the user clicks the diff-stats in the session bar,
+    // which spawns a `delta` diff viewer beside the agent (an embedded split
+    // bound to this one tab). The agent's GLArea is the paned's start child from
+    // the start, so opening / closing the delta split never reparents it —
+    // reparenting a live GLArea is the fragile operation limux avoids (see
+    // split_tree.rs's full-tree-rebuild dance).
     let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let split_paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+    split_paned.set_hexpand(true);
+    split_paned.set_vexpand(true);
+    split_paned.set_shrink_start_child(false);
+    split_paned.set_shrink_end_child(false);
+    split_paned.set_resize_start_child(true);
+    split_paned.set_resize_end_child(true);
+    term.overlay.set_hexpand(true);
     term.overlay.set_vexpand(true);
-    let session_bar = build_session_bar(&tab_id, &term_cwd, &internals.pane_outer);
+    split_paned.set_start_child(Some(&term.overlay));
+
+    // Holds the delta surface's overlay while the split is open (None = closed).
+    let delta_slot: Rc<RefCell<Option<gtk::Widget>>> = Rc::new(RefCell::new(None));
+    let on_diff: Rc<dyn Fn()> = {
+        let split_paned = split_paned.clone();
+        let term_cwd = term_cwd.clone();
+        let delta_slot = delta_slot.clone();
+        let hover_focus = hover_focus.clone();
+        let agent_handle = term.handle.clone();
+        Rc::new(move || {
+            toggle_delta_split(
+                &split_paned,
+                &term_cwd,
+                &delta_slot,
+                &hover_focus,
+                saved_font_size,
+                &agent_handle,
+            );
+        })
+    };
+
+    let session_bar = build_session_bar(&tab_id, &term_cwd, &internals.pane_outer, on_diff);
     container.append(&session_bar);
-    container.append(&term.overlay);
+    container.append(&split_paned);
     let widget: gtk::Widget = container.upcast();
     internals.content_stack.add_named(&widget, Some(&tab_id));
 
