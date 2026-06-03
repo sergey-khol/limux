@@ -1714,16 +1714,6 @@ fn refresh_workspace_sessions(state: &State) {
     }
 }
 
-/// Size of a session's transcript on disk, in bytes. `None` for an empty path
-/// (fork placeholder / not started) or a file that can't be stat'd. Cheap — one
-/// `stat` per row build.
-fn session_transcript_bytes(transcript_path: &str) -> Option<u64> {
-    if transcript_path.is_empty() {
-        return None;
-    }
-    std::fs::metadata(transcript_path).ok().map(|m| m.len())
-}
-
 // ---- Shared status-dot pulse driver ------------------------------------
 // Every "working"/"waiting" status dot (workspace rows + session rows) breathes
 // from ONE timer with a single shared clock, so they pulse in unison instead of
@@ -1947,16 +1937,8 @@ fn build_recent_session_row(
             meta.append(&ws_label);
         }
         if let Some(age) = age_text {
-            // Append transcript size after the age, e.g. "5m ago · 1.2 MB", so
-            // the left-side rows (Recent + per-workspace) match the per-tab
-            // session bar. Size omitted when the transcript can't be stat'd
-            // (fork placeholder / just-started session).
-            let label_text = match session_transcript_bytes(&session.transcript_path) {
-                Some(bytes) => format!("{age} · {}", pane::humanize_bytes(bytes)),
-                None => age.to_string(),
-            };
             let age_label = gtk::Label::builder()
-                .label(&label_text)
+                .label(age)
                 .xalign(1.0)
                 .single_line_mode(true)
                 .build();
