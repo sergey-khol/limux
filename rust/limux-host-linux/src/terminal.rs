@@ -182,6 +182,40 @@ impl TerminalHandle {
         true
     }
 
+    /// Eagerly free the ghostty surface (terminal grid, scrollback, GPU
+    /// buffers) and its pty. Call when the owning tab is removed.
+    ///
+    /// We can't rely on the overlay's `connect_destroy` to do this on a
+    /// single-tab close: `SURFACE_MAP` holds a strong ref to the overlay and
+    /// that entry is removed only *inside* `connect_destroy`, so the overlay
+    /// can never reach refcount 0 (several GLArea signal closures pile on more
+    /// strong-ref cycles). Without this the surface — and the pty keeping the
+    /// agent child alive — would leak until the whole window is disposed.
+    ///
+    /// Mirrors `connect_unrealize` (drop GL state with the context current)
+    /// then the overlay's `connect_destroy` (free the surface + map entry).
+    /// Taking `surface_cell` makes both of those handlers no-op afterwards, so
+    /// there's no double-free; the lingering GLArea closures also all guard on
+    /// `surface_cell` and become no-ops.
+    pub fn teardown(&self) {
+        let Some(surface) = self.surface_cell.borrow_mut().take() else {
+            return;
+        };
+        if self.gl_area.is_realized() {
+            self.gl_area.make_current();
+            unsafe { ghostty_surface_display_unrealized(surface) };
+        }
+        let surface_key = surface as usize;
+        SURFACE_MAP.with(|map| {
+            if let Some(entry) = map.borrow_mut().remove(&surface_key) {
+                unsafe {
+                    drop(Box::from_raw(entry.clipboard_context));
+                }
+            }
+        });
+        unsafe { ghostty_surface_free(surface) };
+    }
+
     /// Reapply the surface size + scale and queue a redraw. Run after a
     /// reparenting event so the next frame paints at the right size
     /// (`00d485a`).

@@ -4242,6 +4242,14 @@ fn remove_tab(
         state.handles.teardown();
     }
 
+    // Terminal/agent tabs: free the ghostty surface + pty eagerly. GTK
+    // reference cycles keep the overlay's connect_destroy from ever firing on
+    // a single-tab close, so without this the surface leaks and the agent
+    // child process is never SIGHUP'd. See `TerminalHandle::teardown`.
+    if let TabKind::Terminal { state } = &entry.kind {
+        state.handle.teardown();
+    }
+
     tab_strip.remove(&entry.tab_button);
     content_stack.remove(&entry.content);
     unregister_session_bar(tab_id);
