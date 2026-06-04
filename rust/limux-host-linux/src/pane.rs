@@ -1639,14 +1639,32 @@ fn toggle_delta_split(
     let Some(cwd) = term_cwd.borrow().clone() else {
         return;
     };
-    // lazygit: a TUI whose Files panel lists the changed files (click or
-    // arrow-select one → its diff fills the main panel, rendered through `delta`
-    // per ~/.config/lazygit/config.yml so it keeps the delta look). Mouse is on.
-    // No trailing shell: quitting lazygit (`q`) exits the child, and the surface
+    // diffnav: a read-only, GitHub-style diff pager — a changed-file tree on the
+    // left, the diff on the right, and nothing else. It renders through `delta`
+    // so it inherits the Catppuccin theme from ~/.gitconfig. Unlike lazygit it
+    // shows one UNIFIED diff per file (staged + unstaged combined), never the
+    // staged/unstaged split (which lazygit hardcodes; see #4915/#4202). Selecting
+    // a file shows only that file; selecting a folder shows only that subtree.
+    //
+    // We pipe the diff in ONE-SHOT (no `--watch`) on purpose. diffnav's --watch
+    // refresh path (its tui.go `fileTreeMsg` → `SetDirPatch("/", …)`) rebuilds the
+    // tree and re-applies a root/current-node patch on every tick, which CLOBBERS
+    // the per-selection isolation — so a folder/file you selected intermittently
+    // shows files from other packages. One-shot avoids that entirely; the cost is
+    // no live auto-refresh (toggle the diff-stats closed/open to re-pull).
+    //
+    // The helper script emits one standard, globally path-sorted `git diff`
+    // (tracked + untracked inline, via a temp-index intent-to-add) so diffnav's
+    // tree order matches the diff stream. It's a script, not inline, because the
+    // command threads through the ghostty shell → diffnav layers and inline
+    // quoting breaks. Layout (unified, file tree, filetype icons) comes from
+    // ~/.config/diffnav/config.yml.
+    //
+    // No trailing shell: quitting diffnav (`q`) exits the child, and the surface
     // is flagged `close_on_child_exit` so that collapses the split (see the
-    // GHOSTTY_ACTION_SHOW_CHILD_EXITED handler in terminal.rs). ESC is left for
-    // lazygit's own use; close from outside via the diff-stats toggle.
-    let command = "lazygit".to_string();
+    // GHOSTTY_ACTION_SHOW_CHILD_EXITED handler in terminal.rs). Close from
+    // outside via the diff-stats toggle.
+    let command = "$HOME/.config/diffnav/limux-diff.sh | diffnav".to_string();
     let callbacks = make_delta_callbacks(split_paned, delta_slot, agent_handle);
     let term = terminal::create_terminal(
         Some(&cwd),

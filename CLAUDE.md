@@ -150,13 +150,42 @@ Codex only gets the `attention` half today (its `notify` script flips `attention
 - `rust/limux-host-linux/src/limux_tab_sidecar.rs` — `Sidecar.state`, `AttentionEntry { attention, state }`, `read_attention_entries` filter (returns sidecars with `attention=true` OR `state=="working"`).
 - `rust/limux-host-linux/src/window.rs` — `reconcile_attention_highlight` applies `limux-ws-attention` / `limux-ws-working` classes to `ws.sidebar_row`. `build_recent_session_row` applies them to the Recent row button. `refresh_recent_sessions_section` / `refresh_workspace_sessions` build matching `unread` + `working` sets. CSS at `row.limux-ws-…` + `.limux-recent-row.limux-ws-…`.
 
-## Local feature: Embedded diff split (lazygit) on the agent session bar
+## Local feature: Embedded diff split (diffnav) on the agent session bar
 
 Clicking the **branch / +/- diff-stats** text in an agent tab's session bar opens an
 **embedded diff viewer split** to the right of the agent terminal — inside the *same
-tab*, not a new tab. It runs `lazygit` (whose Files panel lists the changed files;
-selecting one shows its diff, rendered through `delta` so it matches the in-session
-diff look). Clicking the stats again toggles it closed.
+tab*, not a new tab. It runs **`diffnav`** ([dlvhdr/diffnav](https://github.com/dlvhdr/diffnav)),
+a read-only, GitHub-style diff pager: a changed-file tree on the left, the diff on
+the right, and nothing else. Diffs render through `delta`, so it inherits the
+Catppuccin Mocha theme from `~/.gitconfig`. Clicking the stats again toggles it closed.
+
+**Why diffnav, not lazygit** — lazygit was the original choice but it hardcodes a
+**staged/unstaged split** in the main view for any partially-staged file (no config
+toggle; upstream feature requests [#4915](https://github.com/jesseduffield/lazygit/issues/4915),
+[#4202](https://github.com/jesseduffield/lazygit/discussions/4202)). For *reviewing*
+an agent's changes that split is noise — you want one unified diff per file. diffnav
+shows exactly that (working tree vs HEAD, staged + unstaged combined) and only a
+file-tree + diff, which is what we wanted. Tradeoff: diffnav is read-only (no staging
+/ committing) — fine for a review pane; stage from the agent's own shell if needed.
+
+**Launch command — one-shot, NOT `--watch`** — `$HOME/.config/diffnav/limux-diff.sh | diffnav`.
+We deliberately do **not** use `diffnav --watch`. diffnav isolates the diff to the
+selected node (file → `SetFilePatch`; folder → `SetDirPatch` over that subtree's
+files; see its `pkg/ui/tui.go` `setNodeDiff`), but its `--watch` refresh path
+(`fileTreeMsg` → `SetDirPatch("/", GetCurrNodeDesendantDiffs())`) rebuilds the tree
+and re-applies a root/current-node patch on every tick — clobbering the per-selection
+isolation so a selected folder/file intermittently shows files from other packages.
+One-shot avoids it; the cost is no live auto-refresh (toggle the diff-stats closed/open
+to re-pull). diffnav still reads the diff from **stdin** (the piped script).
+
+The script emits **one standard, globally path-sorted `git diff`** that includes
+untracked files inline, so diffnav's tree order matches the diff stream. To pull
+untracked files into a normal `git diff` (instead of a separate `git diff --no-index`
+block with non-standard `a/dev/null` headers), the script runs `git add -N`
+(intent-to-add) on a **temporary copy of the index** — the real index and `git status`
+are left untouched (verified by hash before/after). It's a script, not inline, because
+the command threads through the ghostty `.shell` → diffnav layers and inline quoting
+breaks.
 
 **Why a GtkPaned wrap, not a new tab** — each terminal tab's content is
 `Box[ session_bar, GtkPaned[ start = agent terminal.overlay ] ]`. The agent's
@@ -167,28 +196,36 @@ split tree to avoid (see `split_tree.rs`). The split is **transient**: never
 persisted, so a restored tab comes back as just the agent terminal (no
 `session.json` / `TabContentState` schema change).
 
-**Close = `q`** — the lazygit surface is created with `TerminalOptions.close_on_child_exit = true`.
+**Close = `q`** — the diffnav surface is created with `TerminalOptions.close_on_child_exit = true`.
 That flag rides into `SurfaceEntry.auto_close_on_child_exit`; the
 `GHOSTTY_ACTION_SHOW_CHILD_EXITED` handler in `terminal.rs` checks it and, for that
 one surface only, runs `on_close` (collapse the split + refocus the agent) and
 returns `true` so ghostty skips its "process exited" overlay. **Normal agent/terminal
 tabs leave the flag false** — do not flip the global return value of that handler
 back to anything other than `false` for them (tabs would vanish on any child exit;
-see the older gotcha in the session-resume section). No GTK-level ESC interception:
-lazygit owns ESC for its own panel navigation.
+see the older gotcha in the session-resume section).
 
 **External dependencies (outside this repo, on the dev machine):**
 - `delta` (git-delta, via Homebrew) + git config: `core.pager = delta`,
   `interactive.diffFilter = delta --color-only`, `delta.navigate/line-numbers/dark/hyperlinks`,
   `merge.conflictStyle = zdiff3`. Powers both the embedded view and plain `git diff`.
-- `lazygit` (via Homebrew) + `~/.config/lazygit/config.yml`:
-  - `git.pagers` (array form — lazygit ≥ 0.61 uses `pagers:`, *not* `paging:`) → `delta --dark --paging=never`.
-  - `gui.screenMode: half` + `gui.enlargedSideViewLocation: top` → only the Files
-    panel + diff, stacked Files-on-top. The Files/diff ratio is **hardcoded** in
-    lazygit to ~1:2 (Files ~33%) when other panels are hidden — `expandedSidePanelWeight`
-    is ignored in screen mode, so that ratio is not configurable without un-hiding
-    the other panels (`getMidSectionWeights` in lazygit's `window_arrangement_helper.go`).
-  - `gui.showCommandLog: false`, `gui.portraitMode: always`.
+- `diffnav` (via Homebrew: `brew install dlvhdr/formulae/diffnav`) + two files under
+  `~/.config/diffnav/`:
+  - `config.yml` — `ui.sideBySide: false` (unified), `ui.icons: nerd-fonts-filetype`
+    (rich filetype glyphs; needs the installed JetBrains Mono Nerd Font), `showFileTree`,
+    `fileTreeWidth`, etc. diffnav renders diffs through `delta`, so the Catppuccin theme
+    in `~/.gitconfig` carries over automatically.
+  - `limux-diff.sh` — the `--watch-cmd` helper (executable). See the launch-command note
+    above for why it's a script and not inline.
+- `lazygit` (via Homebrew) is **no longer used by the embedded split** (replaced by
+  diffnav). `~/.config/lazygit/config.yml` is still present and themed (Catppuccin via
+  delta, file-tree icons, custom unified-diff commands `<c-d>`/`<c-a>`) for standalone
+  `lazygit` use, but limux doesn't launch it anymore.
+- The Catppuccin Mocha delta theme lives in `~/.gitconfig` under `[delta]
+  features = catppuccin-mocha` + a `[delta "catppuccin-mocha"]` block. **Every value
+  containing `#` is double-quoted** — git treats an unquoted `#` as a comment and
+  silently truncates the value (empty `blame-palette` → delta aborts with "must not be
+  empty", which blanks the diff pane).
 
 **Files involved**
 - `rust/limux-host-linux/src/pane.rs` — `toggle_delta_split` / `close_delta_split` /
