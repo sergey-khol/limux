@@ -1237,6 +1237,41 @@ fn unregister_session_bar(tab_id: &str) {
     });
 }
 
+// Live tab-strip title labels keyed by tab id. The label text is kept current
+// for every tab by the OSC title callback (`on_title_changed`), which runs off
+// the global 120 Hz `ghostty_app_tick` — so this is the single source of truth
+// for a tab's *current* title (agent spinner included), independent of focus.
+// The sidebar's pulse driver reads it per frame to animate working session rows
+// in place, without the throttled sidebar rebuild that `on_title_changed` defers.
+thread_local! {
+    static TAB_TITLE_LABELS: RefCell<std::collections::HashMap<String, glib::WeakRef<gtk::Label>>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+fn register_tab_title_label(tab_id: &str, label: &gtk::Label) {
+    TAB_TITLE_LABELS.with(|m| {
+        m.borrow_mut().insert(tab_id.to_string(), label.downgrade());
+    });
+}
+
+fn unregister_tab_title_label(tab_id: &str) {
+    TAB_TITLE_LABELS.with(|m| {
+        m.borrow_mut().remove(tab_id);
+    });
+}
+
+/// The tab's current tab-strip title, or `None` if the tab is gone. Reads the
+/// live label text (same value the tab strip shows), so callers see the agent's
+/// in-progress title without walking the pane widget tree.
+pub fn live_tab_title(tab_id: &str) -> Option<String> {
+    TAB_TITLE_LABELS.with(|m| {
+        m.borrow()
+            .get(tab_id)
+            .and_then(|weak| weak.upgrade())
+            .map(|label| label.label().to_string())
+    })
+}
+
 /// Re-run a single tab's session-bar refresh closure (no-op if the tab is
 /// gone). Used to repaint the bar when an async git diff completes.
 fn refresh_session_bar(tab_id: &str) {
@@ -1896,6 +1931,10 @@ fn add_terminal_tab_inner(
         .and_then(|value| value.id.map(|id| id.to_string()))
         .unwrap_or_else(next_tab_id);
     let (tab_btn, title_label) = build_tab_button("Terminal", &tab_id, internals);
+    // Publish this tab's title label so the sidebar pulse driver can read the
+    // live agent title per frame (see `live_tab_title`). Only terminal tabs run
+    // agents, so only they need to feed the working-row animation.
+    register_tab_title_label(&tab_id, &title_label);
 
     let term_cwd = Rc::new(RefCell::new(
         options
@@ -4206,6 +4245,7 @@ fn remove_tab(
     tab_strip.remove(&entry.tab_button);
     content_stack.remove(&entry.content);
     unregister_session_bar(tab_id);
+    unregister_tab_title_label(tab_id);
 
     if ts.tabs.is_empty() {
         drop(ts);

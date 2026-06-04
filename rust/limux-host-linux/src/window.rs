@@ -1724,6 +1724,11 @@ fn refresh_workspace_sessions(state: &State) {
 // ~60fps CSS animations — one ~20fps timer driving only the dots that pulse.
 struct PulseState {
     dots: Vec<glib::WeakRef<gtk::Widget>>,
+    /// Working/waiting session-row title labels paired with their tab id. On
+    /// each tick we re-read the tab's live title (`pane::live_tab_title`) and
+    /// `set_text` it in place — no sidebar rebuild, so no row churn. Runs only
+    /// while the timer is already alive for the dots, so it costs ~nothing.
+    titles: Vec<(glib::WeakRef<gtk::Label>, String)>,
     source: Option<glib::SourceId>,
     start: Option<std::time::Instant>,
 }
@@ -1731,6 +1736,7 @@ struct PulseState {
 thread_local! {
     static PULSE: RefCell<PulseState> = RefCell::new(PulseState {
         dots: Vec::new(),
+        titles: Vec::new(),
         source: None,
         start: None,
     });
@@ -1749,6 +1755,14 @@ fn dot_is_pulsing(w: &gtk::Widget) -> bool {
 fn register_pulse_dot(widget: &impl IsA<gtk::Widget>) {
     let weak = widget.upcast_ref::<gtk::Widget>().downgrade();
     PULSE.with(|p| p.borrow_mut().dots.push(weak));
+}
+
+/// Register a working/waiting session-row title label so the pulse driver keeps
+/// it tracking the tab's live title. Dead weak refs are pruned on the next tick
+/// (rows are rebuilt when the agent stops working), so no explicit removal.
+fn register_pulse_title(label: &gtk::Label, tab_id: &str) {
+    let weak = label.downgrade();
+    PULSE.with(|p| p.borrow_mut().titles.push((weak, tab_id.to_string())));
 }
 
 /// Start the pulse timer if it isn't already running. Called whenever a dot
@@ -1790,13 +1804,30 @@ fn pulse_tick() -> glib::ControlFlow {
             }
             None => false,
         });
+        // Re-read each working/waiting row's live tab title and set it in place.
+        // Cheap: a registry lookup + a no-op-guarded set_text per tracked row.
+        // The labels pin their width request (see build_recent_session_row), so
+        // set_text never propagates a resize into the selectable ListBox.
+        st.titles.retain(|(weak, tab_id)| match weak.upgrade() {
+            Some(label) => {
+                if let Some(live) = crate::pane::live_tab_title(tab_id) {
+                    if !live.is_empty() && label.text().as_str() != live.as_str() {
+                        label.set_text(&live);
+                    }
+                }
+                true
+            }
+            None => false,
+        });
         if any_pulsing {
             glib::ControlFlow::Continue
         } else {
             // Nothing pulsing — drop the timer (GLib removes it on Break) and
-            // let register/reconcile re-arm it when a dot starts again.
+            // let register/reconcile re-arm it when a dot starts again. Title
+            // refs go too; rebuilt rows re-register if still working.
             st.source = None;
             st.start = None;
+            st.titles.clear();
             glib::ControlFlow::Break
         }
     })
@@ -1876,6 +1907,14 @@ fn build_recent_session_row(
         // working/waiting breathe via the shared driver; unread is static.
         if working || waiting {
             register_pulse_dot(&dot);
+            // Track this row's title so the pulse driver animates the agent's
+            // live title in place. Pin the title's width *request* to 1 char so
+            // per-frame set_text can't change the label's measured size and
+            // cascade a queue_resize into the selectable ListBox (which would
+            // re-render the row selection every tick — visible flicker). hexpand
+            // still fills the row, so the displayed width is unchanged.
+            title_label.set_width_chars(1);
+            register_pulse_title(&title_label, &session.tab_id);
             ensure_pulse_running();
         }
         title_row.append(&dot);
